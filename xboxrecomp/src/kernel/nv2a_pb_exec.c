@@ -3329,6 +3329,16 @@ static int raw_direct_on(void)
     return on;
 }
 
+static int raw_fast_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_RAW_FAST");
+        on = !(e && *e == '0');
+    }
+    return on;
+}
+
 /* Fill rb->direct for every present attribute whose stored format the back
  * end can read as it is, over gathered vertices lo .. lo+nv-1; returns the
  * attr_direct mask. What fetch_attr would turn into zeros (no array, a CMP
@@ -3453,7 +3463,17 @@ static void raw_batch(void)
     for (a = 0; a < NV2A_RAW_ATTRS && a < NV_VERTEX_ATTRS; a++)
         if (s_gpu.attr[a].size && s_gpu.attr[a].stride)
             present |= (uint16_t)(1u << a);
-    memset(&rb, 0, sizeof rb);
+    if (raw_fast_on()) {
+        rb.attr_direct = 0;
+        for (a = 0; a < NV2A_RAW_ATTRS; a++) {
+            rb.direct[a].ptr = NULL;
+            rb.direct[a].type = 0;
+            rb.direct[a].size = 0;
+            rb.direct[a].stride = 0;
+        }
+    } else {
+        memset(&rb, 0, sizeof rb);
+    }
     if (raw_direct_on())
         direct = raw_direct_attrs(&rb, present, lo, nv);
     if (direct) {
