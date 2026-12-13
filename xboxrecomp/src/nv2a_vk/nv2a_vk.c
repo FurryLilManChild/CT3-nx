@@ -3363,6 +3363,174 @@ static uint32_t s_st_draws, s_st_calls, s_st_inst;
 static uint32_t s_st_ubo_reused;           /* CT3-nx: uniform blocks not copied again */
 static uint32_t s_st_push_skipped, s_push_other;   /* CT3-nx: descriptor sets not pushed again */
 
+/* T4.0: draw merge measurement (RECOMP_DRAW_STATS=1) */
+static int s_draw_stats = -1;              /* -1 unset, 0 off, 1 on */
+
+typedef struct {
+    /* Pipeline key (rule 1) */
+    int      prog;
+    uint32_t blend, bsrc, bdst, beq, cmask, depth, topo;
+    /* Render target and zeta (rule 2) */
+    uint32_t color_va, zeta_va;
+    Nv2aSurface surface;
+    /* Scissor as set by set_surface_scissor: x0, y0, x1, y1 in stored pixels */
+    uint32_t scissor_x0, scissor_y0, scissor_x1, scissor_y1;
+    /* Texture and palette VAs (rule 3) */
+    uint32_t tex_va[4], pal_va[4];
+    uint32_t sampler_key[4];
+    /* Uniform blocks (rule 4) */
+    VsBlock vs_block;
+    FsBlock fs_block;
+    uint8_t  vp_consts[VK_CONST_SIZE];
+    /* Vertex format (rule 5) */
+    uint16_t attr_present, attr_direct;
+    struct { uint32_t type, size, stride; } direct[NV2A_RAW_ATTRS];
+    /* Vertex epoch (rule 6) */
+    uint32_t vtx_epoch;
+    /* Command buffer generation (for same command buffer check) */
+    uint32_t cb_gen;
+} DrawKey;
+
+static DrawKey s_prev_draw_key;
+static int     s_prev_draw_valid = 0;
+
+static uint64_t s_merge_window_start = 0;
+static uint32_t s_merge_draws = 0;         /* total draws in window */
+static uint32_t s_merge_cand = 0;          /* candidate draws in window */
+static uint32_t s_merge_run = 0;           /* current run length */
+static uint32_t s_merge_maxrun = 0;        /* longest run in window */
+static uint64_t s_merge_mdata = 0;         /* vertex+index bytes in candidates */
+static uint32_t s_merge_vkcalls = 0;       /* vkCmdDraw* calls in window */
+static uint64_t s_merge_draw_ns = 0;       /* nanoseconds in vkCmdDraw* calls */
+
+static void draw_stats_init(void)
+{
+    if (s_draw_stats < 0) {
+        const char *e = getenv("RECOMP_DRAW_STATS");
+        s_draw_stats = e && *e == '1';
+        if (s_draw_stats)
+            s_merge_window_start = hz_now();
+    }
+}
+
+static void draw_stats_maybe_log(void)
+{
+    if (!s_draw_stats)
+        return;
+    uint64_t now = hz_now();
+    if (now - s_merge_window_start >= 10000000000ull) {
+        double pct = s_merge_draws ? (100.0 * s_merge_cand / s_merge_draws) : 0.0;
+        double avg_us = s_merge_vkcalls ? (s_merge_draw_ns / 1000.0 / s_merge_vkcalls) : 0.0;
+        fprintf(stderr, "[vk] merge 10 s: draws %u, candidates %u (%.1f%%), longest run %u, merge bytes %llu, draw calls %u, draw time %.2f ms (avg %.2f us a call)\n",
+                s_merge_draws, s_merge_cand, pct, s_merge_maxrun,
+                (unsigned long long)s_merge_mdata, s_merge_vkcalls,
+                s_merge_draw_ns / 1e6, avg_us);
+        s_merge_draws = s_merge_cand = s_merge_run = s_merge_maxrun = 0;
+        s_merge_mdata = s_merge_vkcalls = s_merge_draw_ns = 0;
+        s_merge_window_start = now;
+    }
+}
+
+static int draw_keys_equal(const DrawKey *a, const DrawKey *b)
+{
+    if (a->prog != b->prog || a->blend != b->blend || a->bsrc != b->bsrc
+     || a->bdst != b->bdst || a->beq != b->beq || a->cmask != b->cmask
+     || a->depth != b->depth || a->topo != b->topo)
+        return 0;
+    if (a->color_va != b->color_va || a->zeta_va != b->zeta_va)
+        return 0;
+    if (memcmp(&a->surface, &b->surface, sizeof a->surface))
+        return 0;
+    if (a->scissor_x0 != b->scissor_x0 || a->scissor_y0 != b->scissor_y0
+     || a->scissor_x1 != b->scissor_x1 || a->scissor_y1 != b->scissor_y1)
+        return 0;
+    if (memcmp(a->tex_va, b->tex_va, sizeof a->tex_va))
+        return 0;
+    if (memcmp(a->pal_va, b->pal_va, sizeof a->pal_va))
+        return 0;
+    if (memcmp(a->sampler_key, b->sampler_key, sizeof a->sampler_key))
+        return 0;
+    if (memcmp(&a->vs_block, &b->vs_block, sizeof a->vs_block))
+        return 0;
+    if (memcmp(&a->fs_block, &b->fs_block, sizeof a->fs_block))
+        return 0;
+    if (memcmp(a->vp_consts, b->vp_consts, VK_CONST_SIZE))
+        return 0;
+    if (a->attr_present != b->attr_present || a->attr_direct != b->attr_direct)
+        return 0;
+    if (memcmp(a->direct, b->direct, sizeof a->direct))
+        return 0;
+    if (a->vtx_epoch != b->vtx_epoch)
+        return 0;
+    if (a->cb_gen != b->cb_gen)
+        return 0;
+    return 1;
+}
+
+static void draw_stats_record(const Nv2aRawBatch *b, const PipeKey *pipe_key,
+                              const VsBlock *vb, const FsBlock *fb,
+                              const uint8_t *vp_consts,
+                              const uint32_t sampler_key[4],
+                              uint32_t scissor_x0, uint32_t scissor_y0,
+                              uint32_t scissor_x1, uint32_t scissor_y1,
+                              uint32_t vertex_bytes, uint32_t index_bytes,
+                              int is_candidate)
+{
+    draw_stats_maybe_log();
+    s_merge_draws++;
+    if (is_candidate) {
+        s_merge_cand++;
+        s_merge_run++;
+        if (s_merge_run > s_merge_maxrun)
+            s_merge_maxrun = s_merge_run;
+        s_merge_mdata += (uint64_t)vertex_bytes + (uint64_t)index_bytes;
+    } else {
+        s_merge_run = 0;
+    }
+    /* Store this draw's key as the previous for the next comparison */
+    DrawKey *prev = &s_prev_draw_key;
+    prev->prog = pipe_key->prog;
+    prev->blend = pipe_key->blend;
+    prev->bsrc = pipe_key->bsrc;
+    prev->bdst = pipe_key->bdst;
+    prev->beq = pipe_key->beq;
+    prev->cmask = pipe_key->cmask;
+    prev->depth = pipe_key->depth;
+    prev->topo = pipe_key->topo;
+    prev->color_va = b->color_va;
+    prev->zeta_va = b->zeta_va;
+    prev->surface = b->surface;
+    prev->scissor_x0 = scissor_x0;
+    prev->scissor_y0 = scissor_y0;
+    prev->scissor_x1 = scissor_x1;
+    prev->scissor_y1 = scissor_y1;
+    memcpy(prev->tex_va, b->tex_va, sizeof prev->tex_va);
+    memcpy(prev->pal_va, b->pal_va, sizeof prev->pal_va);
+    memcpy(prev->sampler_key, sampler_key, sizeof prev->sampler_key);
+    prev->vs_block = *vb;
+    prev->fs_block = *fb;
+    memcpy(prev->vp_consts, vp_consts, VK_CONST_SIZE);
+    prev->attr_present = b->attr_present;
+    prev->attr_direct = b->attr_direct;
+    uint32_t a;
+    for (a = 0; a < NV2A_RAW_ATTRS; a++) {
+        prev->direct[a].type = b->direct[a].type;
+        prev->direct[a].size = b->direct[a].size;
+        prev->direct[a].stride = b->direct[a].stride;
+    }
+    prev->vtx_epoch = b->vtx_epoch;
+    prev->cb_gen = s_cb_gen;
+    s_prev_draw_valid = 1;
+}
+
+static void draw_stats_time_drawcall(uint64_t draw_ns)
+{
+    if (!s_draw_stats)
+        return;
+    s_merge_vkcalls++;
+    s_merge_draw_ns += draw_ns;
+}
+
 static void pend_flush(void)
 {
     if (!s_pend.on)
@@ -3370,7 +3538,10 @@ static void pend_flush(void)
     s_pend.on = 0;
     if (s_pend.cb_gen != s_cb_gen)
         return;                                 /* cannot happen: flushes go first */
+    uint64_t draw_t0 = s_draw_stats ? hz_now() : 0;
     vkCmdDrawIndexed(s_cb, s_pend.n, s_pend.count, 0, 0, 0);
+    if (s_draw_stats)
+        draw_stats_time_drawcall(hz_now() - draw_t0);
     s_st_calls++;
 }
 
@@ -3446,7 +3617,10 @@ static void pend_hold(const Nv2aRawBatch *b, uint32_t n, VkDeviceSize cat, uint3
         if (!s_pend.idx) {
             s_pend.idx_cap = 0;
             s_pend.on = 0;
+            uint64_t draw_t0 = s_draw_stats ? hz_now() : 0;
             vkCmdDrawIndexed(s_cb, n, 1, 0, 0, 0);
+            if (s_draw_stats)
+                draw_stats_time_drawcall(hz_now() - draw_t0);
             s_st_calls++;
             return;
         }
@@ -3500,6 +3674,7 @@ static void vk_draw_raw(const Nv2aRawBatch *b)
 
     if (!ready())
         return;
+    draw_stats_init();
     s_regs = r;
     s_batch = b;
     if (s_inst_on < 0) {
@@ -3770,6 +3945,66 @@ static void vk_draw_raw(const Nv2aRawBatch *b)
             ub[1].offset = fat;
             ub[1].range = sizeof(FsBlock);
         }
+
+        /* T4.0: capture data for merge measurement after uniforms are built */
+        if (s_draw_stats) {
+            uint32_t vertex_bytes = 0;
+            uint32_t a;
+            for (a = 0; a < NV2A_RAW_ATTRS; a++) {
+                if (b->attr_present & (1u << a)) {
+                    uint32_t st = (b->attr_direct & (1u << a)) ? b->direct[a].stride : 0;
+                    vertex_bytes += b->vertex_count * (st > 16 ? st : 16);
+                }
+            }
+            uint32_t index_bytes = n * 4;
+            uint32_t sampler_key[4];
+            for (i = 0; i < 4; i++)
+                sampler_key[i] = (uint32_t)(uintptr_t)img[i].sampler;
+            uint32_t scissor_x0 = s_sc_cur.offset.x;
+            uint32_t scissor_y0 = s_sc_cur.offset.y;
+            uint32_t scissor_x1 = scissor_x0 + s_sc_cur.extent.width;
+            uint32_t scissor_y1 = scissor_y0 + s_sc_cur.extent.height;
+
+            int is_candidate = 0;
+            if (s_prev_draw_valid) {
+                DrawKey curr_key = {0};
+                curr_key.prog = key.prog;
+                curr_key.blend = key.blend;
+                curr_key.bsrc = key.bsrc;
+                curr_key.bdst = key.bdst;
+                curr_key.beq = key.beq;
+                curr_key.cmask = key.cmask;
+                curr_key.depth = key.depth;
+                curr_key.topo = key.topo;
+                curr_key.color_va = b->color_va;
+                curr_key.zeta_va = b->zeta_va;
+                curr_key.surface = b->surface;
+                curr_key.scissor_x0 = scissor_x0;
+                curr_key.scissor_y0 = scissor_y0;
+                curr_key.scissor_x1 = scissor_x1;
+                curr_key.scissor_y1 = scissor_y1;
+                memcpy(curr_key.tex_va, b->tex_va, sizeof curr_key.tex_va);
+                memcpy(curr_key.pal_va, b->pal_va, sizeof curr_key.pal_va);
+                memcpy(curr_key.sampler_key, sampler_key, sizeof curr_key.sampler_key);
+                curr_key.vs_block = *vb;
+                curr_key.fs_block = *fb;
+                memcpy(curr_key.vp_consts, b->vp_consts, VK_CONST_SIZE);
+                curr_key.attr_present = b->attr_present;
+                curr_key.attr_direct = b->attr_direct;
+                for (a = 0; a < NV2A_RAW_ATTRS; a++) {
+                    curr_key.direct[a].type = b->direct[a].type;
+                    curr_key.direct[a].size = b->direct[a].size;
+                    curr_key.direct[a].stride = b->direct[a].stride;
+                }
+                curr_key.vtx_epoch = b->vtx_epoch;
+                curr_key.cb_gen = s_cb_gen;
+                is_candidate = draw_keys_equal(&curr_key, &s_prev_draw_key);
+            }
+
+            draw_stats_record(b, &key, vb, fb, (const uint8_t *)b->vp_consts, sampler_key,
+                              scissor_x0, scissor_y0, scissor_x1, scissor_y1,
+                              vertex_bytes, index_bytes, is_candidate);
+        }
     }
     if (!upload_vertices(b))
         return;
@@ -3871,7 +4106,10 @@ static void vk_draw_raw(const Nv2aRawBatch *b)
             vkCmdBeginQuery(s_cb, s_f->vis_pool, s_f->vis_used,
                             s_vis_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
         }
+        uint64_t draw_t0 = s_draw_stats ? hz_now() : 0;
         vkCmdDrawIndexed(s_cb, n, 1, 0, 0, 0);
+        if (s_draw_stats)
+            draw_stats_time_drawcall(hz_now() - draw_t0);
         if (vq)
             vkCmdEndQuery(s_cb, s_f->vis_pool, s_f->vis_used++);
         s_st_calls++;
@@ -4042,7 +4280,10 @@ static void vk_clear(const Nv2aSurface *sf, const Nv2aRenderState *rs,
             s_sc_cur = rect.rect;
             vkCmdPushConstants(s_cb, s_clr_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, c);
             s_push_other++;                     /* (to be safe: another layout) */
+            uint64_t draw_t0 = s_draw_stats ? hz_now() : 0;
             vkCmdDraw(s_cb, 3, 1, 0, 0);
+            if (s_draw_stats)
+                draw_stats_time_drawcall(hz_now() - draw_t0);
             s_pipe_foreign = 1;                 /* the next draw rebinds its own */
             s_dyn_valid = 0;                    /* and resets its dynamic state */
             s_cb_gen++;                         /* incl. vertex input (cached per gen) */
@@ -4373,7 +4614,10 @@ static int present_fxaa(VkSurf *s, int cy, VkImage dst, VkImageView dview, VkFor
     pc[4] = 1.0f / (float)s->pw; pc[5] = 1.0f / (float)s->ph;
     pc[6] = (float)cy / (float)s->ph; pc[7] = (float)(s->ph - 2 * cy) / (float)s->ph;
     vkCmdPushConstants(s_cb, s_pp_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, pc);
+    uint64_t draw_t0 = s_draw_stats ? hz_now() : 0;
     vkCmdDraw(s_cb, 3, 1, 0, 0);
+    if (s_draw_stats)
+        draw_stats_time_drawcall(hz_now() - draw_t0);
     p_end_rendering(s_cb);
     b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     b.dstAccessMask = final == VK_IMAGE_LAYOUT_GENERAL ? VK_ACCESS_MEMORY_READ_BIT : 0;
