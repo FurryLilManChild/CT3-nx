@@ -68,7 +68,10 @@ static volatile uint64_t s_qr_head, s_qr_tail;  /* bytes written (renderer), rea
 static volatile int s_qr_sleep, s_qr_waiting;
 static int s_qr_on = -1;
 static int s_qr_spin = 200, s_qr_batch = 48;   /* RECOMP_VK_RECORD_SPIN, _BATCH */
+static int s_qr_draw_batch = 10;                /* RECOMP_QR_BATCH_DRAWS */
+static int s_qr_batch_draws = -1;               /* RECOMP_QR_BATCH (0=off) */
 static uint32_t s_qr_unwoken;
+static uint32_t s_qr_draws_since_wake;
 static QR_LOCK_T s_qr_lock;
 static QR_COND_T s_qr_cond;
 static uint64_t s_qr_cmds, s_qr_syncs, s_qr_sync_ns, s_qr_full;
@@ -124,6 +127,9 @@ static int qr_on(void)
         s_qr_on = !(e && *e == '0');
         if ((e = getenv("RECOMP_VK_RECORD_SPIN")) != NULL) s_qr_spin = atoi(e);
         if ((e = getenv("RECOMP_VK_RECORD_BATCH")) != NULL) s_qr_batch = atoi(e);
+        if ((e = getenv("RECOMP_QR_BATCH_DRAWS")) != NULL) s_qr_draw_batch = atoi(e);
+        if ((e = getenv("RECOMP_QR_BATCH")) != NULL) s_qr_batch_draws = atoi(e);
+        if (s_qr_batch_draws < 0) s_qr_batch_draws = 1;  /* default ON */
         if (s_qr_on) {
             s_qr = (uint8_t *)malloc(QR_BYTES);
             QR_LOCK_INIT(&s_qr_lock);
@@ -205,7 +211,15 @@ static void qr_commit(void *p)
     QHdr *h = (QHdr *)p;
     qr_store(&s_qr_head, s_qr_head + h->size);
     s_qr_cmds++;
-    if (++s_qr_unwoken >= (uint32_t)s_qr_batch) {
+    /* Draw-based batching: wake the recorder once per N draws instead of
+     * every s_qr_batch commands. This reduces mutex contention on the
+     * recorder's condition variable. RECOMP_QR_BATCH=0 disables. */
+    if (s_qr_batch_draws > 0 && (h->id == QC_DRAW_INDEXED || h->id == QC_DRAW)) {
+        if (++s_qr_draws_since_wake >= (uint32_t)s_qr_draw_batch) {
+            s_qr_draws_since_wake = 0;
+            qr_wake();
+        }
+    } else if (++s_qr_unwoken >= (uint32_t)s_qr_batch) {
         s_qr_unwoken = 0;
         qr_wake();
     }
