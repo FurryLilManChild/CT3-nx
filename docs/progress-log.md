@@ -1,5 +1,25 @@
 # Progress log (newest first)
 
+## 2026-12-13: graphics thread per-draw cost (step 3)
+
+Three optimizations targeting the graphics thread (nv2a_ack_thread) profile:
+- T1 (xboxrecomp/src/kernel/nv2a_pb_exec.c): raw_batch() removed redundant memset(&rb, 0, sizeof rb)
+  (1.2% of graphics thread). Replaced with explicit initialization of only attr_direct and direct[] array;
+  all other Nv2aRawBatch fields are explicitly set later. Flag: RECOMP_RAW_FAST=0 to disable (default ON).
+- T2 (xboxrecomp/src/nv2a_vk/nv2a_vk_rec.h): qr_commit/qr_alloc draw-based batching. Wake recorder thread
+  once per N draws (default 10) instead of every s_qr_batch commands (default 48). Reduces mutex contention
+  (svcArbitrateLock ~1.1%, qr_commit 2.2%). Flags: RECOMP_QR_BATCH=0 to disable (default ON);
+  RECOMP_QR_BATCH_DRAWS=<n> to configure draws per wake.
+- T3 (xboxrecomp/src/nv2a_vk/nv2a_vk.c): bind_stage() texture bind cache. Per stage, cache the bound
+  imageView/sampler/scale keyed by texture register words. Reuse when registers and texture VAs match and
+  texture objects are unchanged (checked frame == current frame). Avoids redundant tex_get (2.5%) and
+  bind_stage (1.6%) work. Flag: RECOMP_VK_TEX_CACHE=0 to disable (default ON).
+
+Build: exit=0 (podman switch/build.sh). No new warnings in changed files.
+Expected effect: from profile percentages (memset 1.2%, qr_commit 2.2%, tex_get 2.5%, bind_stage 1.6%),
+these changes target ~7.5% of graphics thread self time. Heavy scenes (1000-1700 draws/frame) should benefit
+most from per-draw cost reduction.
+
 ## 2026-12-13: 16:9 widescreen patch default
 
 - The widescreen patch "Crazy Taxi 3 - High Roller {Widescreen} (NTSC) [Nemesis2000].jmp" from Jay's Xbox Patch Hub was analysed: it has 22 hunks (OFFSET:HEX lines) declaring 122 bytes; 76 bytes actually differ from the original XBE. It writes 0x3FE38E38 (16/9) over 0x3FAAAAAB (4/3) at 22 offsets, and 0x42960000 (75.0) over 0x42700000 (60.0) at 10 of those offsets. Targets default.xbe SHA-256 eceb4aa071ce9b883566decd70c9ff3c3853003a0bbb4099972232c4edbdb87c
