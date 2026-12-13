@@ -10,15 +10,16 @@ Three optimizations targeting the graphics thread (nv2a_ack_thread) profile:
   once per N draws (default 10) instead of every s_qr_batch commands (default 48). Reduces mutex contention
   (svcArbitrateLock ~1.1%, qr_commit 2.2%). Flags: RECOMP_QR_BATCH=0 to disable (default ON);
   RECOMP_QR_BATCH_DRAWS=<n> to configure draws per wake.
-- T3 (xboxrecomp/src/nv2a_vk/nv2a_vk.c): bind_stage() texture bind cache. Per stage, cache the bound
-  imageView/sampler/scale keyed by texture register words. Reuse when registers and texture VAs match and
-  texture objects are unchanged (checked frame == current frame). Avoids redundant tex_get (2.5%) and
-  bind_stage (1.6%) work. Flag: RECOMP_VK_TEX_CACHE=0 to disable (default ON).
+- T3 (bind_stage() texture bind cache, commit db53c02) was REVERTED (commit 580306c). It returned a cached
+  imageView, sampler and surface pointer keyed only by texture register words and the texture's checked frame.
+  A texture evicted and recreated within the same frame, or a render target recreated mid-frame, could leave
+  the cache pointing at a destroyed Vulkan handle or a stale surface. Under heavy scenes, the texture cache
+  is under eviction pressure, so this is not a rare case. Revisit only with the cache keyed by object identity
+  and invalidated on every eviction and surface recreation.
 
-Build: exit=0 (podman switch/build.sh). No new warnings in changed files.
-Expected effect: from profile percentages (memset 1.2%, qr_commit 2.2%, tex_get 2.5%, bind_stage 1.6%),
-these changes target ~7.5% of graphics thread self time. Heavy scenes (1000-1700 draws/frame) should benefit
-most from per-draw cost reduction.
+Build: exit=0 (podman switch/build.sh) for T1 and T2. T3 was built before the revert; the reverted tree was not rebuilt.
+Expected effect of T1 and T2 alone: memset from raw_batch 1.2%, qr_commit 2.2% (with svcArbitrateLock about
+1.1%) of graphics thread self time. Not measured on a Switch yet.
 
 ## 2026-12-13: 16:9 widescreen patch default
 
