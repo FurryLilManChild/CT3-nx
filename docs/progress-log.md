@@ -1,5 +1,13 @@
 # Progress log (newest first)
 
+## 2026-12-13: T4.0 draw merge measurement
+
+- Implemented RECOMP_DRAW_STATS=1 flag (off by default) in xboxrecomp/src/nv2a_vk/nv2a_vk.c
+- Measures per 10-second window: draws, candidates (under rules 1-6 from design), longest candidate run, merge bytes (vertex+index), vkCmdDraw* calls, and draw call nanoseconds
+- Log format: "[vk] merge 10 s: draws N, candidates C (P%), longest run R, merge bytes B, draw calls D, draw time T ms (avg U us a call)"
+- Previous draw key preserved across windows; no Vulkan call changes when flag is on
+- Build: exit=0 (podman switch/build.sh), no new warnings in nv2a_vk.c
+
 ## 2026-12-13: graphics thread per-draw cost (step 3)
 
 Three optimizations targeting the graphics thread (nv2a_ack_thread) profile:
