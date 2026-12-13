@@ -31,11 +31,7 @@ if [ -n "${SH_JMP:-}" ]; then
     PATCH_DIR="$HERE/out/xbe_patch"
     mkdir -p "$PATCH_DIR"
     PATCHED="$PATCH_DIR/$(basename "${XBE%.xbe}")_patched.xbe"
-    ANY_SHA=0
-    if [ -n "${SH_XBE:-}" ] && [ "$SH_XBE" != "$HERE/assets/game_root/default.xbe" ]; then
-        ANY_SHA=1
-    fi
-    python3 "$HERE/tools/apply_jmp.py" "$XBE" "$SH_JMP" "$PATCHED" ${ANY_SHA:+--any-sha}
+    python3 "$HERE/tools/apply_jmp.py" "$XBE" "$SH_JMP" "$PATCHED"
     XBE="$PATCHED"
 fi
 
