@@ -63,12 +63,12 @@ def check_bounds(hunks, file_size):
 
 
 def apply_patch(input_path, output_path, hunks, any_sha=False):
-    """Apply the patch and write the output file."""
+    """Apply the patch and write the output file. Return count of actually changed bytes."""
     with open(input_path, "rb") as f:
-        data = bytearray(f.read())
+        original = f.read()
 
     if not any_sha:
-        sha = hashlib.sha256(data).hexdigest()
+        sha = hashlib.sha256(original).hexdigest()
         if sha != EXPECTED_SHA256:
             print(f"Error: input SHA-256 mismatch (got {sha}, expected {EXPECTED_SHA256})")
             print("Use --any-sha to bypass this check")
@@ -78,11 +78,15 @@ def apply_patch(input_path, output_path, hunks, any_sha=False):
         print("Error: output path must differ from input path")
         sys.exit(1)
 
+    data = bytearray(original)
     for offset, patch_data in hunks:
         data[offset:offset + len(patch_data)] = patch_data
 
     with open(output_path, "wb") as f:
         f.write(data)
+
+    changed = sum(1 for a, b in zip(original, data) if a != b)
+    return changed
 
 
 def main():
@@ -103,7 +107,7 @@ def main():
         for offset, data in hunks:
             print(f"  0x{offset:x}: {len(data)} byte(s) = {data.hex()}")
             total += len(data)
-        print(f"Total bytes to change: {total}")
+        print(f"Total declared bytes: {total}")
         return 0
 
     if not args.input or not args.output:
@@ -116,9 +120,8 @@ def main():
         file_size = len(f.read())
     check_bounds(hunks, file_size)
 
-    apply_patch(args.input, args.output, hunks, args.any_sha)
+    changed = apply_patch(args.input, args.output, hunks, args.any_sha)
 
-    changed = sum(len(d) for _, d in hunks)
     print(f"Applied {len(hunks)} hunk(s), {changed} byte(s) changed")
     return 0
 
