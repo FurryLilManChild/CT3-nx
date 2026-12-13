@@ -1444,20 +1444,6 @@ static void rt_scale(uint32_t w, uint32_t h, uint32_t sw, uint32_t sh,
  * Video). Read on the executor thread at every cube stage bind. */
 volatile int nv2a_vk_cube_maps = 1;
 
-/* Texture bind cache: per stage, cache the last bound imageView/sampler and
- * the register values that produced them. RECOMP_VK_TEX_CACHE=0 disables. */
-typedef struct {
-    uint32_t regs[9];       /* base+0..8, and 0x1E70 */
-    uint32_t tex_va, pal_va;
-    VkImageView image_view;
-    VkSampler sampler;
-    float scale[2];
-    VkSurf *sampled;
-    int valid;
-} TexBindCache;
-static TexBindCache s_tex_bind_cache[4];
-static int s_tex_cache_on = -1;
-
 /* Stage i: its image view (a surface or a cached texture), sampler and
  * texcoord scale. Records uploads, so call it outside rendering or accept
  * that it ends the pass. */
@@ -1500,65 +1486,7 @@ static void bind_stage(const uint32_t *regs, int i, float scale[2], VkDescriptor
         if (texoff & (1 << i))
             return;
     }
-
-    /* Texture bind cache: check if the relevant registers and texture VAs
-     * are unchanged since the last draw for this stage. RECOMP_VK_TEX_CACHE=0 disables. */
-    if (s_tex_cache_on < 0) {
-        const char *e = getenv("RECOMP_VK_TEX_CACHE");
-        s_tex_cache_on = !(e && *e == '0');
-    }
     va = s_batch->tex_va[i];
-    uint32_t pal_va = s_batch->pal_va[i];
-    if (s_tex_cache_on) {
-        TexBindCache *c = &s_tex_bind_cache[i];
-        uint32_t tex_mode = regs[0x1E70 / 4];
-        if (c->valid &&
-            c->regs[0] == regs[base] &&
-            c->regs[1] == regs[base + 1] &&
-            c->regs[2] == regs[base + 2] &&
-            c->regs[3] == regs[base + 3] &&
-            c->regs[4] == regs[base + 4] &&
-            c->regs[5] == regs[base + 5] &&
-            c->regs[6] == regs[base + 7] &&
-            c->regs[7] == regs[base + 8] &&
-            c->regs[8] == tex_mode &&
-            c->tex_va == va &&
-            c->pal_va == pal_va) {
-            /* Registers and VAs match. Now verify the texture objects
-             * themselves haven't changed (generation check). */
-            VkTex *t = NULL;
-            for (uint32_t ti = 0; ti < VK_MAX_TEX; ti++) {
-                if (s_tex[ti].image && s_tex[ti].va == va && s_tex[ti].color == ((regs[base + 1] >> 8) & 0xFF) &&
-                    s_tex[ti].w == (1u << ((regs[base + 1] >> 20) & 0xF)) &&
-                    s_tex[ti].h == (1u << ((regs[base + 1] >> 24) & 0xF)) &&
-                    s_tex[ti].face == 0 && s_tex[ti].pal == pal_va) {
-                    t = &s_tex[ti];
-                    break;
-                }
-            }
-            int tex_unchanged = (t && t->checked == s_frame);
-            int pal_unchanged = 1;
-            if (pal_va) {
-                VkTex *pt = NULL;
-                for (uint32_t ti = 0; ti < VK_MAX_TEX; ti++) {
-                    if (s_tex[ti].image && s_tex[ti].va == pal_va) {
-                        pt = &s_tex[ti];
-                        break;
-                    }
-                }
-                pal_unchanged = (pt && pt->checked == s_frame);
-            }
-            if (tex_unchanged && pal_unchanged) {
-                /* Cache hit: reuse the previous bind result. */
-                out->imageView = c->image_view;
-                out->sampler = c->sampler;
-                scale[0] = c->scale[0];
-                scale[1] = c->scale[1];
-                *sampled = c->sampled;
-                return;
-            }
-        }
-    }
     if (tex_size_from_format(color)) {
         uint32_t most;
         w = 1u << ((format >> 20) & 0xF);
@@ -1639,28 +1567,6 @@ static void bind_stage(const uint32_t *regs, int i, float scale[2], VkDescriptor
             key |= (uint32_t)an << 20;          /* bits 20..24: anisotropy */
     }
     out->sampler = sampler_get(key);
-
-    /* Update texture bind cache. */
-    if (s_tex_cache_on) {
-        TexBindCache *c = &s_tex_bind_cache[i];
-        c->regs[0] = regs[base];
-        c->regs[1] = regs[base + 1];
-        c->regs[2] = regs[base + 2];
-        c->regs[3] = regs[base + 3];
-        c->regs[4] = regs[base + 4];
-        c->regs[5] = regs[base + 5];
-        c->regs[6] = regs[base + 7];
-        c->regs[7] = regs[base + 8];
-        c->regs[8] = regs[0x1E70 / 4];
-        c->tex_va = va;
-        c->pal_va = pal_va;
-        c->image_view = out->imageView;
-        c->sampler = out->sampler;
-        c->scale[0] = scale[0];
-        c->scale[1] = scale[1];
-        c->sampled = *sampled;
-        c->valid = 1;
-    }
 }
 
 /* ── Shaders and pipelines ────────────────────────────────────────── */
@@ -4536,9 +4442,6 @@ static void vk_flip(void)
         s_ts_open = 0;
     }
     s_frame++;
-    /* Invalidate texture bind cache at frame boundary. */
-    for (int ti = 0; ti < 4; ti++)
-        s_tex_bind_cache[ti].valid = 0;
     if (s_inst_alt)
         s_inst_on = s_frame & 1;
     {
