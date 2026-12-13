@@ -1,5 +1,13 @@
 # Progress log (newest first)
 
+## 2026-12-13: 16:9 widescreen patch default
+
+- The widescreen patch "Crazy Taxi 3 - High Roller {Widescreen} (NTSC) [Nemesis2000].jmp" from Jay's Xbox Patch Hub was analysed: it has 22 hunks (OFFSET:HEX lines) declaring 122 bytes; 76 bytes actually differ from the original XBE. It writes 0x3FE38E38 (16/9) over 0x3FAAAAAB (4/3) at 22 offsets, and 0x42960000 (75.0) over 0x42700000 (60.0) at 10 of those offsets. Targets default.xbe SHA-256 eceb4aa071ce9b883566decd70c9ff3c3853003a0bbb4099972232c4edbdb87c
+- The regenerated C writes the camera FOV global MEM32(0x0021A3D8) and the aspect global MEM32(0x0021A430)
+- 5 occurrences of 4/3 and 9 of 60.0 remain in other code (not patched by the patch; to be checked on screen)
+- The default is switched to 16:9 on this branch, pending the owner's approval
+- The patch must be applied before regen (SH_JMP, see tools/regen.sh)
+
 ## 2026-11-09: Switch test 12a results
 
 - Boots and plays (Mark): a shift at 30 to 47 fps, with short stretches near 60; inconsistent (frames that miss

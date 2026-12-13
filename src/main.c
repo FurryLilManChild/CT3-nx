@@ -399,10 +399,9 @@ static int game_main(void)
      *   RECOMP_AC97_READY  DirectSound needs the codec present to create; "plain"
      *                      is the variant that needs no fault handling */
 #ifdef _WIN32
-    /* CoD-nx: Mark asked for 4:3 (2026-10-27): the game is told the Xbox is
-     * set to a 4:3 TV and the picture is shown pillarboxed, not stretched.
-     * RECOMP_WIDESCREEN=1 in the env file brings 16:9 back. */
-    if (!getenv("RECOMP_WIDESCREEN")) _putenv("RECOMP_WIDESCREEN=0");
+    /* CT3-nx: the widescreen patch (Jay's Xbox Patch Hub) renders 3D at 16:9.
+     * Default is 16:9; RECOMP_WIDESCREEN=0 restores 4:3. */
+    if (!getenv("RECOMP_WIDESCREEN")) _putenv("RECOMP_WIDESCREEN=1");
     if (!getenv("RECOMP_VBLANK"))     _putenv("RECOMP_VBLANK=1");
     if (!getenv("RECOMP_AC97_READY")) _putenv("RECOMP_AC97_READY=plain");
     if (!getenv("RECOMP_USB"))        _putenv("RECOMP_USB=1");
@@ -413,7 +412,7 @@ static int game_main(void)
     if (!getenv("RECOMP_CULL"))       _putenv("RECOMP_CULL=0");
 #endif
 #else
-    setenv("RECOMP_WIDESCREEN", "0", 0);   /* CoD-nx: 4:3, as on Windows above */
+    setenv("RECOMP_WIDESCREEN", "1", 0);   /* CT3-nx: 16:9 default (widescreen patch) */
     setenv("RECOMP_VBLANK", "1", 0);
     setenv("RECOMP_AC97_READY", "plain", 0);
     setenv("RECOMP_USB", "1", 0);       /* the pad is on the MCPX's OHCI */
