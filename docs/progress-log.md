@@ -1,5 +1,16 @@
 # Progress log (newest first)
 
+## 2026-12-14: per-draw copies on the graphics thread
+
+- Analysis: profiled memmove/memcmp/memset in raw_batch and pend_matches (out/prof_boost.txt, slot 1 = graphics thread)
+- Candidates evaluated:
+  1. pend_matches memcmp (2.7%): compares index array each draw. CANNOT optimize: regs_changed() explicitly skips draw data methods (ARRAY_ELEMENT16/DRAW_ARRAYS at 0x1800-0x1820); index data from pushbuffer not in compared registers; s_raw_idx rewritten every draw so content must be verified against s_pend.idx for correct instancing.
+  2. raw_batch index copy with re-basing (memmove): subtracts lo from each index. CANNOT optimize safely: re-basing needed because Vulkan vertexOffset is per-draw but index buffer shared for instancing; different draws have different lo, can't share index buffer without re-basing; using vertexOffset would break instancing.
+  3. raw_batch memset(&rb, 0, sizeof rb) (1.0%): REMOVED. Every Nv2aRawBatch field explicitly set after memset (prim, vertex_count, attr_present, attr_direct, direct[], attr_const, attr_const_gen, vtx_epoch, tex_va[], pal_va[], vp_prog_gen, vp_const_gen, vp_program, vp_slots, vp_consts, vp_const_count, vp_start, surface, color_va, zeta_va, xform, composite[16], vp_offset[4], aa_sx, aa_sy, attrs, indices, index_count, regs). raw_fast_on() path explicitly zeroes same fields; raw_direct_attrs() sets attr_direct/direct[] when enabled; zero is correct default.
+- Switch: RECOMP_GFX_COPY=0 disables (restores memset), default ON. Same getenv-once pattern as RECOMP_RAW_FAST.
+- Commit: 067cd38
+- Build: exit=0 (podman switch/build.sh), no new warnings
+
 ## 2026-12-14: flip queue cap (Stage 2, off by default)
 
 - Switch: RECOMP_FLIP_QUEUE=N (integer, default 0 = off, current behaviour unchanged)
