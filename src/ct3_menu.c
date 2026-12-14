@@ -111,7 +111,7 @@ static void opt_defaults(Options *o)
     memcpy(o->map, s_map_xbox, 8);
     o->crop = 0;                /* not yet checked on Crazy Taxi 3 */
     o->scale = 0;               /* 1x (Mark, 2026-10-29) */
-    o->widescreen = 0;          /* 4:3 (Mark, 2026-10-29) */
+    o->widescreen = 1;          /* 16:9 default (widescreen patch adopted); 4:3 remains selectable in the menu */
     o->fxaa = 1;
     o->aniso = 2;
     o->music = 2;

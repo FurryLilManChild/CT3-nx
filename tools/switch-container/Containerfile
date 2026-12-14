@@ -1,0 +1,28 @@
+# Switch build container for CT3-nx (switch/build.sh, Vulkan with NVK by default).
+#
+#   podman build -t localhost/ct3-switch-dev:latest -f tools/switch-container/Containerfile tools/switch-container
+#
+# Base: devkitPro with switch-dev, switch-sdl2 and mesa-switch's NVK (libnvk.a,
+# libvulkan.a, vk_video headers), from ghcr.io/danfromtico/switch-dev-legacy-vulkan
+# (MIT). glslang 15.4.0 is built here for the Switch toolchain.
+FROM ghcr.io/danfromtico/switch-dev-legacy-vulkan:latest
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends rsync ca-certificates git \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN git clone --depth 1 --branch 15.4.0 https://github.com/KhronosGroup/glslang.git /src/glslang \
+ && cmake -S /src/glslang -B /src/glslang-build -G Ninja \
+      -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/Switch.cmake \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=/opt/glslang-switch \
+      -DENABLE_OPT=OFF -DGLSLANG_TESTS=OFF -DENABLE_GLSLANG_BINARIES=OFF \
+ && cmake --build /src/glslang-build \
+ && cmake --install /src/glslang-build \
+ && rm -rf /src/glslang /src/glslang-build
+
+ENV DEVKITPRO=/opt/devkitpro \
+    NVK_SDK=/opt/devkitpro/portlibs/switch \
+    GLSLANG_DIR=/opt/glslang-switch
+
+WORKDIR /work

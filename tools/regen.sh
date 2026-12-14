@@ -7,6 +7,7 @@
 #   XBOXRECOMP_DIR  toolkit            (default: the vendored xboxrecomp/)
 #   SH_XBE      default.xbe        (default: assets/game_root/default.xbe)
 #   SH_GEN_DIR  output directory   (default: out/gen)
+#   SH_JMP      .jmp patch file    (optional, applies before regen)
 #   LIFT_ONLY=1     skip disasm/func_id/abi (enough after editing
 #                   recomp_manual.c; seeds need the full run)
 #   TRACE_FUNCS     JSON list of addresses whose entries are logged
@@ -24,6 +25,15 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TK="${XBOXRECOMP_DIR:-$HERE/xboxrecomp}"
 XBE="${SH_XBE:-$HERE/assets/game_root/default.xbe}"
 GEN="${SH_GEN_DIR:-$HERE/out/gen}"
+
+# Optional: apply a Jay's Magic Patcher .jmp to the XBE before regen.
+if [ -n "${SH_JMP:-}" ]; then
+    PATCH_DIR="$HERE/out/xbe_patch"
+    mkdir -p "$PATCH_DIR"
+    PATCHED="$PATCH_DIR/$(basename "${XBE%.xbe}")_patched.xbe"
+    python3 "$HERE/tools/apply_jmp.py" "$XBE" "$SH_JMP" "$PATCHED"
+    XBE="$PATCHED"
+fi
 
 cd "$TK"
 if [ "${LIFT_ONLY:-0}" != "1" ]; then

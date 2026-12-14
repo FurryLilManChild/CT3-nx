@@ -1,5 +1,115 @@
 # Progress log (newest first)
 
+## 2026-12-14: per-draw copies on the graphics thread
+
+- Analysis: profiled memmove/memcmp/memset in raw_batch and pend_matches (out/prof_boost.txt, slot 1 = graphics thread)
+- Candidates evaluated:
+  1. pend_matches memcmp (2.7%): compares index array each draw. CANNOT optimize: regs_changed() explicitly skips draw data methods (ARRAY_ELEMENT16/DRAW_ARRAYS at 0x1800-0x1820); index data from pushbuffer not in compared registers; s_raw_idx rewritten every draw so content must be verified against s_pend.idx for correct instancing.
+  2. raw_batch index copy with re-basing (memmove): subtracts lo from each index. CANNOT optimize safely: re-basing needed because Vulkan vertexOffset is per-draw but index buffer shared for instancing; different draws have different lo, can't share index buffer without re-basing; using vertexOffset would break instancing.
+  3. raw_batch memset(&rb, 0, sizeof rb) (1.0%): REMOVED. Every Nv2aRawBatch field explicitly set after memset (prim, vertex_count, attr_present, attr_direct, direct[], attr_const, attr_const_gen, vtx_epoch, tex_va[], pal_va[], vp_prog_gen, vp_const_gen, vp_program, vp_slots, vp_consts, vp_const_count, vp_start, surface, color_va, zeta_va, xform, composite[16], vp_offset[4], aa_sx, aa_sy, attrs, indices, index_count, regs). raw_fast_on() path explicitly zeroes same fields; raw_direct_attrs() sets attr_direct/direct[] when enabled; zero is correct default.
+- Switch: RECOMP_GFX_COPY=0 disables (restores memset), default ON. Same getenv-once pattern as RECOMP_RAW_FAST.
+- Commit: 067cd38
+- Build: exit=0 (podman switch/build.sh), no new warnings
+
+## 2026-12-14: flip queue cap (Stage 2, off by default)
+
+- Switch: RECOMP_FLIP_QUEUE=N (integer, default 0 = off, current behaviour unchanged)
+- Design: at NV097_FLIP_INCREMENT_WRITE, if limit N > 0 and flips are being retired (s_flip_hooked), wait while flips in flight (submitted flip_write minus retired flip_read, modulo flip_modulo) >= N. The wait uses the existing driver_event signal with a 250 ms timeout; on timeout, advance flip_read by one to unblock (matching FLIP_STALL behaviour) and log a message. Every drawn frame is still presented, in order, never dropped or reordered.
+- Build: exit=0 (podman switch/build.sh), no new warnings in modified files
+- Unverified on hardware: retire latency reduction, hitch count with queue cap, whether 250 ms timeout fires in practice
+
+## 2026-12-14: per-thread waiters on the frame-sync object
+
+- Added per-thread waiter counts to the existing [sync] line (RECOMP_SYNC_STATS=1, off by default)
+- New line format:
+  "[sync] 10 s obj 0xADDR: waits W, signalled S, latency avg A us, p50 P us, p90 Q us, max M us; signallers: tid T1 n N1 (irql L1), tid T2 n N2 (irql L2), tid T3 n N3 (irql L3) dropped D; waiters: tid U1 n K1 avg V1 us, tid U2 n K2 avg V2 us, tid U3 n K3 avg V3 us, other O"
+- Waiter struct: { DWORD tid; uint64_t count; uint64_t blocked_us; } with SYNC_MAX_WAITERS = 4 slots
+- Top 3 waiters printed by count, with average blocked time (blocked_us / count)
+- New "waiters_other" counter for waiters beyond the tracked 4 (mirrors signallers "dropped" pattern)
+- Waiter data recorded in sync_stats_wait_end when a wait returns signalled, using the thread id and blocked time from the existing wait_slots table
+- Reset with the existing 10 s window (memset clears the new fields)
+- With flag off: no new work beyond existing branch; same kernel calls in same order
+- Build: exit=0 (podman switch/build.sh), no new warnings in modified files
+
+## 2026-12-14: frame-sync event measurement
+
+- Implemented RECOMP_SYNC_STATS=1 flag (off by default) in xboxrecomp/src/kernel/kernel_bridge.c
+- Measures wait-to-signal latency and signaller threads for guest dispatcher objects (KEVENT/KSEMAPHORE)
+- Log format (exact, every 10 s per object, top 3 by wait count):
+  "[sync] 10 s obj 0xADDR: waits W, signalled S, latency avg A us, p50 P us, p90 Q us, max M us; signallers: tid T1 N1 (irql L1), tid T2 N2 (irql L2) ..."
+- Uses existing wait_now_us() (QueryPerformanceCounter) for microsecond timing
+- Fixed-size histogram: 42 buckets (1 ms each up to 40 ms + overflow) for p50/p90, no dynamic allocation
+- 16-slot wait-start table keyed by thread ID; drops counted and reported
+- Signaller IRQL: 1 = dispatch (xbox_thread_holds_dispatch), 0 = thread, -1 = unknown
+- With flag off: single predictable branch per instrumented site (kdisp_wait entry, kdisp_wait exit, kdisp_signal), no clock reads
+- With flag on: same lock acquisitions, same CV operations, same returns; only clock reads and counter updates added
+- Build: exit=0 (podman switch/build.sh), no new warnings in modified files
+
+## 2026-12-14: flip and main-wait breakdown measurement
+
+- Implemented RECOMP_FLIP_STATS=1 flag (off by default) in xboxrecomp/src/nv2a_vk/nv2a_vk.c, xboxrecomp/src/kernel/nv2a_pb_exec.c, and xboxrecomp/src/kernel/kernel_bridge.c
+- Measures four metrics per 10-second window:
+  - A. Presenter breakdown in vk_flip/frame_begin: "[flip] 10 s presenter: flips F, fence wait A us a flip, acquire B us a flip, present C us a flip, other D us a flip"
+  - B. Retire latency from flip submission (NV097_FLIP_INCREMENT_WRITE in executor) to nv2a_pb_flip_retired: "[flip] 10 s retire: retired N, latency avg X us, max Y us"
+  - C. Flip loop wake reasons: signalled (WAIT_OBJECT_0) vs timed out (WAIT_TIMEOUT): "[flip] 10 s loop: signalled S, timed out T"
+  - D. Main thread kwait top 3 objects by address: "[kwait] 10 s top objects: 0xADDR calls C blocked B ms, ..."
+- With flag off: single predictable branch per instrumented site, no extra clock reads
+- With flag on: same Vulkan and system calls in same order; only clock reads added
+- Build: exit=0 (podman switch/build.sh), no new warnings in modified files
+
+## 2026-12-14: wait chain measurement
+
+- Implemented RECOMP_WAIT_STATS=1 flag (off by default) in xboxrecomp/src/kernel/nv2a_pb_exec.c and kernel_bridge.c
+- Measures three waits per 10-second window:
+  - trap: NOP trap wait loop in nv2a_pb_trap_deliver_hooked (graphics thread)
+  - flip: FLIP_STALL wait loop in nv2a_pb_exec_method (graphics thread)
+  - kwait: KeWaitForSingleObject/kdisp_wait in kernel_bridge.c (main thread)
+- Log format (exact):
+  "[wait] 10 s trap: calls C, blocked B, blocked ms T (avg U us a block)"
+  "[wait] 10 s flip: calls C, blocked B, blocked ms T (avg U us a block)"
+  "[wait] 10 s kwait: calls C, blocked B, blocked ms T (avg U us a block)"
+  plus per-category breakdown for kwait (event, semaphore, host_handle, unknown)
+- Uses QueryPerformanceCounter for microsecond timing; GetTickCount64 for 10s window
+- With flag off: single predictable branch per wait; with flag on: same calls in same order, only clock reads added
+- Build: exit=0 (podman switch/build.sh), no new warnings in modified files
+
+## 2026-12-13: T4.0 draw merge measurement
+
+- Implemented RECOMP_DRAW_STATS=1 flag (off by default) in xboxrecomp/src/nv2a_vk/nv2a_vk.c
+- Measures per 10-second window: draws, candidates (under rules 1-6 from design), longest candidate run, merge bytes (vertex+index), vkCmdDraw* calls, and draw call nanoseconds
+- Log format: "[vk] merge 10 s: draws N, candidates C (P%), longest run R, merge bytes B, draw calls D, draw time T ms (avg U us a call)"
+- Previous draw key preserved across windows; no Vulkan call changes when flag is on
+- Build: exit=0 (podman switch/build.sh), no new warnings in nv2a_vk.c
+
+## 2026-12-13: graphics thread per-draw cost (step 3)
+
+Three optimizations targeting the graphics thread (nv2a_ack_thread) profile:
+- T1 (xboxrecomp/src/kernel/nv2a_pb_exec.c): raw_batch() removed redundant memset(&rb, 0, sizeof rb)
+  (1.2% of graphics thread). Replaced with explicit initialization of only attr_direct and direct[] array;
+  all other Nv2aRawBatch fields are explicitly set later. Flag: RECOMP_RAW_FAST=0 to disable (default ON).
+- T2 (xboxrecomp/src/nv2a_vk/nv2a_vk_rec.h): qr_commit/qr_alloc draw-based batching. Wake recorder thread
+  once per N draws (default 10) instead of every s_qr_batch commands (default 48). Reduces mutex contention
+  (svcArbitrateLock ~1.1%, qr_commit 2.2%). Flags: RECOMP_QR_BATCH=0 to disable (default ON);
+  RECOMP_QR_BATCH_DRAWS=<n> to configure draws per wake.
+- T3 (bind_stage() texture bind cache, commit db53c02) was REVERTED (commit 580306c). It returned a cached
+  imageView, sampler and surface pointer keyed only by texture register words and the texture's checked frame.
+  A texture evicted and recreated within the same frame, or a render target recreated mid-frame, could leave
+  the cache pointing at a destroyed Vulkan handle or a stale surface. Under heavy scenes, the texture cache
+  is under eviction pressure, so this is not a rare case. Revisit only with the cache keyed by object identity
+  and invalidated on every eviction and surface recreation.
+
+Build: exit=0 (podman switch/build.sh) for T1 and T2. T3 was built before the revert; the reverted tree was not rebuilt.
+Expected effect of T1 and T2 alone: memset from raw_batch 1.2%, qr_commit 2.2% (with svcArbitrateLock about
+1.1%) of graphics thread self time. Not measured on a Switch yet.
+
+## 2026-12-13: 16:9 widescreen patch default
+
+- The widescreen patch "Crazy Taxi 3 - High Roller {Widescreen} (NTSC) [Nemesis2000].jmp" from Jay's Xbox Patch Hub was analysed: it has 22 hunks (OFFSET:HEX lines) declaring 122 bytes; 76 bytes actually differ from the original XBE. It writes 0x3FE38E38 (16/9) over 0x3FAAAAAB (4/3) at 22 offsets, and 0x42960000 (75.0) over 0x42700000 (60.0) at 10 of those offsets. Targets default.xbe SHA-256 eceb4aa071ce9b883566decd70c9ff3c3853003a0bbb4099972232c4edbdb87c
+- The regenerated C writes the camera FOV global MEM32(0x0021A3D8) and the aspect global MEM32(0x0021A430)
+- 5 occurrences of 4/3 and 9 of 60.0 remain in other code (not patched by the patch; to be checked on screen)
+- The default is switched to 16:9 on this branch, pending the owner's approval
+- The patch must be applied before regen (SH_JMP, see tools/regen.sh)
+
 ## 2026-11-09: Switch test 12a results
 
 - Boots and plays (Mark): a shift at 30 to 47 fps, with short stretches near 60; inconsistent (frames that miss

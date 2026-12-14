@@ -200,3 +200,8 @@ the rule.
     figure, then corrected it to 1.25 to 1.4x; the measured gain on lifted code was about 1.15x (31.8% of main
     thread samples against 36.6%). Rule: before quoting another port's gain, compare its baseline with ours, and
     give the estimate as a range with what it rests on.
+
+37. **Check dependencies before running regen.** The first regen attempt on this branch failed because the Python
+    module capstone was not installed (install with pip install --user capstone). The disk quota of /tmp was also
+    exceeded by a folder of about 3.8 GB (/tmp/test_gen/c) that was not created by the work and was left in place.
+    Rule: verify the Python environment and available disk space before starting a regeneration run.
