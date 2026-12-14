@@ -3400,6 +3400,18 @@ static int raw_fast_on(void)
     return on;
 }
 
+/* RECOMP_GFX_COPY=0: disable per-draw copy optimizations (default ON).
+ * Same style as RECOMP_RAW_FAST. */
+static int gfx_copy_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_GFX_COPY");
+        on = !(e && *e == '0');
+    }
+    return on;
+}
+
 /* Fill rb->direct for every present attribute whose stored format the back
  * end can read as it is, over gathered vertices lo .. lo+nv-1; returns the
  * attr_direct mask. What fetch_attr would turn into zeros (no array, a CMP
@@ -3580,7 +3592,7 @@ static void raw_batch(void)
             rb.direct[a].size = 0;
             rb.direct[a].stride = 0;
         }
-    } else {
+    } else if (!gfx_copy_on()) {
         memset(&rb, 0, sizeof rb);
     }
     if (raw_direct_on())
