@@ -1,5 +1,12 @@
 # Progress log (newest first)
 
+## 2026-12-14: flip queue cap (Stage 2, off by default)
+
+- Switch: RECOMP_FLIP_QUEUE=N (integer, default 0 = off, current behaviour unchanged)
+- Design: at NV097_FLIP_INCREMENT_WRITE, if limit N > 0 and flips are being retired (s_flip_hooked), wait while flips in flight (submitted flip_write minus retired flip_read, modulo flip_modulo) >= N. The wait uses the existing driver_event signal with a 250 ms timeout; on timeout, advance flip_read by one to unblock (matching FLIP_STALL behaviour) and log a message. Every drawn frame is still presented, in order, never dropped or reordered.
+- Build: exit=0 (podman switch/build.sh), no new warnings in modified files
+- Unverified on hardware: retire latency reduction, hitch count with queue cap, whether 250 ms timeout fires in practice
+
 ## 2026-12-14: per-thread waiters on the frame-sync object
 
 - Added per-thread waiter counts to the existing [sync] line (RECOMP_SYNC_STATS=1, off by default)
