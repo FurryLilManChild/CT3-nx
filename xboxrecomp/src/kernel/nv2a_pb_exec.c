@@ -77,6 +77,20 @@ static int flip_stats_enabled(void)
     return c;
 }
 
+/* RECOMP_FLIP_QUEUE=N: cap flips in flight ahead of the display to N.
+ * N=0 (default) = no cap, current behaviour. N>0 = wait while in-flight >= N. */
+static int flip_queue_limit(void)
+{
+    static int c = -2;
+    if (c == -2) {
+        const char *e = getenv("RECOMP_FLIP_QUEUE");
+        c = e ? atoi(e) : 0;
+        if (c < 0)
+            c = 0;
+    }
+    return c;
+}
+
 /* Flip loop stats: signalled vs timeout */
 typedef struct {
     uint64_t signalled;
@@ -5258,6 +5272,41 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         return;
 
     case NV097_FLIP_INCREMENT_WRITE:
+        /* RECOMP_FLIP_QUEUE=N: wait while flips in flight >= N.
+         * In-flight = submitted (flip_write) - retired (flip_read), modulo flip_modulo. */
+        {
+            int limit = flip_queue_limit();
+            if (limit > 0 && InterlockedCompareExchange(&s_flip_hooked, 0, 0)) {
+                ULONGLONG give_up = GetTickCount64() + 250;
+                for (;;) {
+                    flip_apply_retired();
+                    unsigned in_flight = s_gpu.flip_modulo
+                        ? (s_gpu.flip_write + s_gpu.flip_modulo - s_gpu.flip_read) % s_gpu.flip_modulo
+                        : s_gpu.flip_write - s_gpu.flip_read;
+                    if (in_flight < (unsigned)limit)
+                        break;
+                    if (GetTickCount64() > give_up) {
+                        static unsigned timeouts;
+                        if (timeouts++ < 8)
+                            fprintf(stderr, "  [PB] FLIP_QUEUE: limit %d reached, no flip retired in 250 ms "
+                                    "(read %u write %u), going on\n",
+                                    limit, s_gpu.flip_read, s_gpu.flip_write);
+                        /* Advance read index to unblock, matching FLIP_STALL behaviour. */
+                        s_gpu.flip_read = s_gpu.flip_modulo
+                            ? (s_gpu.flip_read + 1) % s_gpu.flip_modulo
+                            : s_gpu.flip_read + 1;
+                        break;
+                    }
+                    if (wait_stats_enabled()) {
+                        uint64_t start_us = wait_now_us();
+                        DWORD r = WaitForSingleObject(driver_event(), 1);
+                        wait_stats_record(&s_wait_flip, start_us, r == WAIT_TIMEOUT);
+                    } else {
+                        WaitForSingleObject(driver_event(), 1);
+                    }
+                }
+            }
+        }
         s_gpu.flip_write = s_gpu.flip_modulo
                          ? (s_gpu.flip_write + 1) % s_gpu.flip_modulo
                          : s_gpu.flip_write + 1;
