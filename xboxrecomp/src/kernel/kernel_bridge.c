@@ -76,6 +76,15 @@ static int flip_stats_enabled(void)
     return c;
 }
 
+/* RECOMP_SYNC_STATS=1: measure wait-to-signal latency and signaller threads for guest event objects. Off by default. */
+static int sync_stats_enabled(void)
+{
+    static int c = -1;
+    if (c < 0)
+        c = getenv("RECOMP_SYNC_STATS") != NULL;
+    return c;
+}
+
 /* Per-object kwait stats for RECOMP_FLIP_STATS=1 */
 #define KWAIT_TOP_OBJECTS 3
 typedef struct {
@@ -121,6 +130,209 @@ static void kwait_objects_stats_maybe_log(void)
         }
         s_kwait_objects_stats.window_start_ms = now_ms + 10000;
     }
+}
+
+/* ---- RECOMP_SYNC_STATS: wait-to-signal latency for guest event objects ---- */
+
+/* Latency histogram: buckets of 1 ms up to 40 ms + overflow */
+#define SYNC_LATENCY_BUCKETS 42  /* 0-40 ms (1ms each) + overflow (41) */
+#define SYNC_MAX_OBJECTS 3       /* top 3 objects per window */
+#define SYNC_WAIT_SLOTS 16       /* fixed-size table for wait start times */
+#define SYNC_MAX_SIGNALLERS 3    /* max signallers to report per object */
+
+typedef struct {
+    uint32_t addr;
+    uint64_t waits;
+    uint64_t signalled;
+    uint64_t latency_sum_us;
+    uint64_t latency_buckets[SYNC_LATENCY_BUCKETS];
+    uint64_t max_latency_us;
+    /* Signaller info: top 3 signallers by count */
+    struct {
+        DWORD tid;
+        uint64_t count;
+        int irql;  /* 1 = interrupt level (holds dispatch), 0 = not, -1 = unknown */
+    } signallers[SYNC_MAX_SIGNALLERS];
+    uint64_t dropped;
+    uint64_t window_start_ms;
+} sync_object_stats_t;
+
+typedef struct {
+    sync_object_stats_t objects[SYNC_MAX_OBJECTS];
+    /* Wait start times: keyed by thread id, small fixed table */
+    struct {
+        DWORD tid;
+        uint32_t obj_addr;
+        uint64_t start_us;
+    } wait_slots[SYNC_WAIT_SLOTS];
+} sync_stats_t;
+
+static sync_stats_t s_sync_stats = {0};
+
+/* Find or create a slot for an object address in the top objects array */
+static sync_object_stats_t *sync_stats_find_or_add_object(uint32_t addr)
+{
+    int i, empty = -1;
+    uint64_t min_waits = UINT64_MAX;
+    int min_idx = 0;
+
+    for (i = 0; i < SYNC_MAX_OBJECTS; i++) {
+        if (s_sync_stats.objects[i].addr == addr)
+            return &s_sync_stats.objects[i];
+        if (s_sync_stats.objects[i].waits == 0 && empty == -1)
+            empty = i;
+        if (s_sync_stats.objects[i].waits < min_waits) {
+            min_waits = s_sync_stats.objects[i].waits;
+            min_idx = i;
+        }
+    }
+    int idx = empty >= 0 ? empty : min_idx;
+    sync_object_stats_t *obj = &s_sync_stats.objects[idx];
+    if (obj->addr != addr) {
+        /* Reset the object for new address */
+        memset(obj, 0, sizeof(*obj));
+        obj->addr = addr;
+        obj->window_start_ms = GetTickCount64() + 10000;
+    }
+    return obj;
+}
+
+/* Record a signaller for an object */
+static void sync_stats_record_signaller(sync_object_stats_t *obj, DWORD tid, int irql)
+{
+    for (int i = 0; i < SYNC_MAX_SIGNALLERS; i++) {
+        if (obj->signallers[i].tid == tid || obj->signallers[i].tid == 0) {
+            obj->signallers[i].tid = tid;
+            obj->signallers[i].count++;
+            obj->signallers[i].irql = irql;
+            return;
+        }
+    }
+    /* Table full, replace the one with lowest count */
+    int min_idx = 0;
+    uint64_t min_count = obj->signallers[0].count;
+    for (int i = 1; i < SYNC_MAX_SIGNALLERS; i++) {
+        if (obj->signallers[i].count < min_count) {
+            min_count = obj->signallers[i].count;
+            min_idx = i;
+        }
+    }
+    obj->signallers[min_idx].tid = tid;
+    obj->signallers[min_idx].count = 1;
+    obj->signallers[min_idx].irql = irql;
+}
+
+/* Add latency to histogram bucket */
+static void sync_stats_add_latency(sync_object_stats_t *obj, uint64_t latency_us)
+{
+    uint64_t latency_ms = latency_us / 1000;
+    int bucket = (latency_ms >= 40) ? (SYNC_LATENCY_BUCKETS - 1) : (int)latency_ms;
+    obj->latency_buckets[bucket]++;
+    obj->latency_sum_us += latency_us;
+    if (latency_us > obj->max_latency_us)
+        obj->max_latency_us = latency_us;
+}
+
+/* Compute percentile from histogram */
+static uint64_t sync_stats_percentile(sync_object_stats_t *obj, double pct)
+{
+    uint64_t total = obj->signalled;
+    if (total == 0)
+        return 0;
+    uint64_t target = (uint64_t)((double)total * pct / 100.0);
+    uint64_t cumulative = 0;
+    for (int i = 0; i < SYNC_LATENCY_BUCKETS; i++) {
+        cumulative += obj->latency_buckets[i];
+        if (cumulative >= target) {
+            if (i == SYNC_LATENCY_BUCKETS - 1)
+                return obj->max_latency_us;
+            return (uint64_t)i * 1000;  /* bucket represents i ms */
+        }
+    }
+    return obj->max_latency_us;
+}
+
+/* Log sync stats every 10 seconds */
+static void sync_stats_maybe_log(void)
+{
+    if (!sync_stats_enabled())
+        return;
+    uint64_t now_ms = GetTickCount64();
+    int any = 0;
+    for (int i = 0; i < SYNC_MAX_OBJECTS; i++) {
+        sync_object_stats_t *obj = &s_sync_stats.objects[i];
+        if (obj->waits == 0)
+            continue;
+        if (!obj->window_start_ms)
+            obj->window_start_ms = now_ms + 10000;
+        if (now_ms < obj->window_start_ms)
+            continue;
+        any = 1;
+        uint64_t avg_us = obj->signalled ? obj->latency_sum_us / obj->signalled : 0;
+        uint64_t p50_us = sync_stats_percentile(obj, 50.0);
+        uint64_t p90_us = sync_stats_percentile(obj, 90.0);
+        fprintf(stderr, "[sync] 10 s obj 0x%08X: waits %llu, signalled %llu, latency avg %llu us, p50 %llu us, p90 %llu us, max %llu us; signallers:",
+                obj->addr,
+                (unsigned long long)obj->waits,
+                (unsigned long long)obj->signalled,
+                (unsigned long long)avg_us,
+                (unsigned long long)p50_us,
+                (unsigned long long)p90_us,
+                (unsigned long long)obj->max_latency_us);
+        int printed_signallers = 0;
+        for (int s = 0; s < SYNC_MAX_SIGNALLERS; s++) {
+            if (obj->signallers[s].tid && printed_signallers < 3) {
+                const char *irql_str = obj->signallers[s].irql == 1 ? "dispatch" :
+                                       obj->signallers[s].irql == 0 ? "thread" : "unknown";
+                fprintf(stderr, " tid %lu n %llu (irql %s)%s",
+                        (unsigned long)obj->signallers[s].tid,
+                        (unsigned long long)obj->signallers[s].count,
+                        irql_str,
+                        printed_signallers < 2 ? "," : "");
+                printed_signallers++;
+            }
+        }
+        if (obj->dropped)
+            fprintf(stderr, " dropped %llu", (unsigned long long)obj->dropped);
+        fprintf(stderr, "\n");
+        /* Reset this object for next window */
+        memset(obj, 0, sizeof(*obj));
+    }
+    if (any) {
+        /* Also clear wait slots that might be stale */
+        for (int i = 0; i < SYNC_WAIT_SLOTS; i++)
+            s_sync_stats.wait_slots[i].tid = 0;
+    }
+}
+
+/* Record wait start for a thread on an object */
+static void sync_stats_wait_start(uint32_t obj_addr, DWORD tid, uint64_t start_us)
+{
+    for (int i = 0; i < SYNC_WAIT_SLOTS; i++) {
+        if (s_sync_stats.wait_slots[i].tid == 0 || s_sync_stats.wait_slots[i].tid == tid) {
+            s_sync_stats.wait_slots[i].tid = tid;
+            s_sync_stats.wait_slots[i].obj_addr = obj_addr;
+            s_sync_stats.wait_slots[i].start_us = start_us;
+            return;
+        }
+    }
+    /* Table full - will be counted as dropped when wait ends */
+}
+
+/* Record wait end and compute latency */
+static uint64_t sync_stats_wait_end(uint32_t obj_addr, DWORD tid, uint64_t end_us)
+{
+    for (int i = 0; i < SYNC_WAIT_SLOTS; i++) {
+        if (s_sync_stats.wait_slots[i].tid == tid && s_sync_stats.wait_slots[i].obj_addr == obj_addr) {
+            uint64_t start_us = s_sync_stats.wait_slots[i].start_us;
+            s_sync_stats.wait_slots[i].tid = 0;
+            s_sync_stats.wait_slots[i].obj_addr = 0;
+            if (end_us >= start_us)
+                return end_us - start_us;
+            return 0;
+        }
+    }
+    return 0; /* Not found - dropped */
 }
 
 /* Wait stats for kwait (main thread) */
@@ -2817,6 +3029,7 @@ static NTSTATUS kdisp_wait(uint32_t count, const uint32_t *vas,
 {
     DWORD start = GetTickCount();
     uint32_t i;
+    uint64_t sync_wait_start_us = 0;
 
     kdisp_init();
     EnterCriticalSection(&g_kdisp_cs);
@@ -2829,6 +3042,25 @@ static NTSTATUS kdisp_wait(uint32_t count, const uint32_t *vas,
                     ready++;
             }
             if (ready == count) {
+                /* RECOMP_SYNC_STATS: wait_all satisfied, compute latency for each object */
+                if (sync_stats_enabled() && sync_wait_start_us) {
+                    uint64_t end_us = wait_now_us();
+                    for (i = 0; i < count; i++) {
+                        if (vas[i]) {
+                            uint64_t latency_us = sync_stats_wait_end(vas[i], GetCurrentThreadId(), end_us);
+                            if (latency_us > 0) {
+                                sync_object_stats_t *obj = sync_stats_find_or_add_object(vas[i]);
+                                obj->waits++;
+                                obj->signalled++;
+                                sync_stats_add_latency(obj, latency_us);
+                            } else {
+                                sync_object_stats_t *obj = sync_stats_find_or_add_object(vas[i]);
+                                obj->dropped++;
+                            }
+                        }
+                    }
+                    sync_stats_maybe_log();
+                }
                 for (i = 0; i < count; i++)
                     if (vas[i])
                         kdisp_try_acquire(vas[i], 1);
@@ -2839,6 +3071,22 @@ static NTSTATUS kdisp_wait(uint32_t count, const uint32_t *vas,
             for (i = 0; i < count; i++) {
                 if (vas[i] ? kdisp_try_acquire(vas[i], 1)
                            : WaitForSingleObject(hosts[i], 0) == WAIT_OBJECT_0) {
+                    /* RECOMP_SYNC_STATS: wait satisfied, compute latency */
+                    if (sync_stats_enabled() && vas[i] && sync_wait_start_us) {
+                        uint64_t end_us = wait_now_us();
+                        uint64_t latency_us = sync_stats_wait_end(vas[i], GetCurrentThreadId(), end_us);
+                        if (latency_us > 0) {
+                            sync_object_stats_t *obj = sync_stats_find_or_add_object(vas[i]);
+                            obj->waits++;
+                            obj->signalled++;
+                            sync_stats_add_latency(obj, latency_us);
+                            sync_stats_maybe_log();
+                        } else {
+                            /* Dropped - wait slot not found */
+                            sync_object_stats_t *obj = sync_stats_find_or_add_object(vas[i]);
+                            obj->dropped++;
+                        }
+                    }
                     LeaveCriticalSection(&g_kdisp_cs);
                     return (NTSTATUS)(STATUS_SUCCESS + i);
                 }
@@ -2850,6 +3098,20 @@ static NTSTATUS kdisp_wait(uint32_t count, const uint32_t *vas,
             if (ms != INFINITE) {
                 DWORD spent = GetTickCount() - start;
                 if (spent >= ms) {
+                    /* RECOMP_SYNC_STATS: timeout - clean up wait slots */
+                    if (sync_stats_enabled()) {
+                        for (i = 0; i < count; i++) {
+                            if (vas[i]) {
+                                for (int s = 0; s < SYNC_WAIT_SLOTS; s++) {
+                                    if (s_sync_stats.wait_slots[s].tid == GetCurrentThreadId() &&
+                                        s_sync_stats.wait_slots[s].obj_addr == vas[i]) {
+                                        s_sync_stats.wait_slots[s].tid = 0;
+                                        s_sync_stats.wait_slots[s].obj_addr = 0;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     LeaveCriticalSection(&g_kdisp_cs);
                     return STATUS_TIMEOUT;
                 }
@@ -2858,6 +3120,15 @@ static NTSTATUS kdisp_wait(uint32_t count, const uint32_t *vas,
             }
             if (ms != 0)
                 xbox_gil_resv_drop(1);  /* CT3-nx: not signalled: this wait blocks */
+
+            /* RECOMP_SYNC_STATS: record wait start for guest objects */
+            if (sync_stats_enabled()) {
+                sync_wait_start_us = wait_now_us();
+                for (i = 0; i < count; i++) {
+                    if (vas[i])
+                        sync_stats_wait_start(vas[i], GetCurrentThreadId(), sync_wait_start_us);
+                }
+            }
 
             /* Determine wait category for stats */
             int cat = 3; /* unknown */
@@ -2975,6 +3246,15 @@ static int32_t kdisp_signal(uint32_t va, int32_t add, int set_to_one)
     prev = (int32_t)BRIDGE_MEM32(va + 4);
     BRIDGE_MEM32(va + 4) = (uint32_t)(set_to_one ? 1 : prev + add);
     WakeAllConditionVariable(&g_kdisp_cv);
+
+    /* RECOMP_SYNC_STATS: record signaller */
+    if (sync_stats_enabled()) {
+        DWORD tid = GetCurrentThreadId();
+        int irql = xbox_thread_holds_dispatch() ? 1 : 0;
+        sync_object_stats_t *obj = sync_stats_find_or_add_object(va);
+        sync_stats_record_signaller(obj, tid, irql);
+    }
+
     LeaveCriticalSection(&g_kdisp_cs);
     return prev;
 }
