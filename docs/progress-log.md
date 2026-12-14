@@ -1,5 +1,18 @@
 # Progress log (newest first)
 
+## 2026-12-14: per-thread waiters on the frame-sync object
+
+- Added per-thread waiter counts to the existing [sync] line (RECOMP_SYNC_STATS=1, off by default)
+- New line format:
+  "[sync] 10 s obj 0xADDR: waits W, signalled S, latency avg A us, p50 P us, p90 Q us, max M us; signallers: tid T1 n N1 (irql L1), tid T2 n N2 (irql L2), tid T3 n N3 (irql L3) dropped D; waiters: tid U1 n K1 avg V1 us, tid U2 n K2 avg V2 us, tid U3 n K3 avg V3 us, other O"
+- Waiter struct: { DWORD tid; uint64_t count; uint64_t blocked_us; } with SYNC_MAX_WAITERS = 4 slots
+- Top 3 waiters printed by count, with average blocked time (blocked_us / count)
+- New "waiters_other" counter for waiters beyond the tracked 4 (mirrors signallers "dropped" pattern)
+- Waiter data recorded in sync_stats_wait_end when a wait returns signalled, using the thread id and blocked time from the existing wait_slots table
+- Reset with the existing 10 s window (memset clears the new fields)
+- With flag off: no new work beyond existing branch; same kernel calls in same order
+- Build: exit=0 (podman switch/build.sh), no new warnings in modified files
+
 ## 2026-12-14: frame-sync event measurement
 
 - Implemented RECOMP_SYNC_STATS=1 flag (off by default) in xboxrecomp/src/kernel/kernel_bridge.c

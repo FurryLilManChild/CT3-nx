@@ -139,6 +139,7 @@ static void kwait_objects_stats_maybe_log(void)
 #define SYNC_MAX_OBJECTS 3       /* top 3 objects per window */
 #define SYNC_WAIT_SLOTS 16       /* fixed-size table for wait start times */
 #define SYNC_MAX_SIGNALLERS 3    /* max signallers to report per object */
+#define SYNC_MAX_WAITERS 4       /* max waiters to track per object */
 
 typedef struct {
     uint32_t addr;
@@ -154,6 +155,13 @@ typedef struct {
         int irql;  /* 1 = interrupt level (holds dispatch), 0 = not, -1 = unknown */
     } signallers[SYNC_MAX_SIGNALLERS];
     uint64_t dropped;
+    /* Waiter info: top 3 waiters by count */
+    struct {
+        DWORD tid;
+        uint64_t count;
+        uint64_t blocked_us;
+    } waiters[SYNC_MAX_WAITERS];
+    uint64_t waiters_other;
     uint64_t window_start_ms;
 } sync_object_stats_t;
 
@@ -220,6 +228,21 @@ static void sync_stats_record_signaller(sync_object_stats_t *obj, DWORD tid, int
     obj->signallers[min_idx].tid = tid;
     obj->signallers[min_idx].count = 1;
     obj->signallers[min_idx].irql = irql;
+}
+
+/* Record a waiter for an object */
+static void sync_stats_record_waiter(sync_object_stats_t *obj, DWORD tid, uint64_t blocked_us)
+{
+    for (int i = 0; i < SYNC_MAX_WAITERS; i++) {
+        if (obj->waiters[i].tid == tid || obj->waiters[i].tid == 0) {
+            obj->waiters[i].tid = tid;
+            obj->waiters[i].count++;
+            obj->waiters[i].blocked_us += blocked_us;
+            return;
+        }
+    }
+    /* Table full and new tid - count in other */
+    obj->waiters_other++;
 }
 
 /* Add latency to histogram bucket */
@@ -294,6 +317,22 @@ static void sync_stats_maybe_log(void)
         }
         if (obj->dropped)
             fprintf(stderr, " dropped %llu", (unsigned long long)obj->dropped);
+        /* Print top 3 waiters by count */
+        fprintf(stderr, "; waiters:");
+        int printed_waiters = 0;
+        for (int w = 0; w < SYNC_MAX_WAITERS; w++) {
+            if (obj->waiters[w].tid && printed_waiters < 3) {
+                uint64_t waiter_avg = obj->waiters[w].count ? obj->waiters[w].blocked_us / obj->waiters[w].count : 0;
+                fprintf(stderr, " tid %lu n %llu avg %llu us%s",
+                        (unsigned long)obj->waiters[w].tid,
+                        (unsigned long long)obj->waiters[w].count,
+                        (unsigned long long)waiter_avg,
+                        printed_waiters < 2 ? "," : "");
+                printed_waiters++;
+            }
+        }
+        if (obj->waiters_other)
+            fprintf(stderr, " other %llu", (unsigned long long)obj->waiters_other);
         fprintf(stderr, "\n");
         /* Reset this object for next window */
         memset(obj, 0, sizeof(*obj));
@@ -3053,6 +3092,7 @@ static NTSTATUS kdisp_wait(uint32_t count, const uint32_t *vas,
                                 obj->waits++;
                                 obj->signalled++;
                                 sync_stats_add_latency(obj, latency_us);
+                                sync_stats_record_waiter(obj, GetCurrentThreadId(), latency_us);
                             } else {
                                 sync_object_stats_t *obj = sync_stats_find_or_add_object(vas[i]);
                                 obj->dropped++;
@@ -3080,6 +3120,7 @@ static NTSTATUS kdisp_wait(uint32_t count, const uint32_t *vas,
                             obj->waits++;
                             obj->signalled++;
                             sync_stats_add_latency(obj, latency_us);
+                            sync_stats_record_waiter(obj, GetCurrentThreadId(), latency_us);
                             sync_stats_maybe_log();
                         } else {
                             /* Dropped - wait slot not found */
