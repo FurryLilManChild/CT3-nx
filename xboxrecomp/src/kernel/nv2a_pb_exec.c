@@ -68,6 +68,43 @@ static int wait_stats_enabled(void)
     return c;
 }
 
+/* RECOMP_FLIP_STATS=1: measure flip loop wake reasons, retire latency. Off by default. */
+static int flip_stats_enabled(void)
+{
+    static int c = -1;
+    if (c < 0)
+        c = getenv("RECOMP_FLIP_STATS") != NULL;
+    return c;
+}
+
+/* Flip loop stats: signalled vs timeout */
+typedef struct {
+    uint64_t signalled;
+    uint64_t timed_out;
+    uint64_t window_start_ms;
+} flip_loop_stats_t;
+
+static flip_loop_stats_t s_flip_loop_stats = {0};
+
+static void flip_loop_stats_maybe_log(void)
+{
+    if (!flip_stats_enabled())
+        return;
+    uint64_t now_ms = GetTickCount64();
+    if (!s_flip_loop_stats.window_start_ms)
+        s_flip_loop_stats.window_start_ms = now_ms + 10000;
+    if (now_ms >= s_flip_loop_stats.window_start_ms) {
+        if (s_flip_loop_stats.signalled || s_flip_loop_stats.timed_out) {
+            fprintf(stderr, "[flip] 10 s loop: signalled %llu, timed out %llu\n",
+                    (unsigned long long)s_flip_loop_stats.signalled,
+                    (unsigned long long)s_flip_loop_stats.timed_out);
+        }
+        s_flip_loop_stats.signalled = 0;
+        s_flip_loop_stats.timed_out = 0;
+        s_flip_loop_stats.window_start_ms = now_ms + 10000;
+    }
+}
+
 void nv2a_pb_exec_report(void);
 
 /* Would writing this surface land on the title's own image?
@@ -4738,12 +4775,68 @@ static void trap_deliver_hooked(volatile uint32_t *nv, uint32_t method,
 static volatile LONG s_flip_retired;
 static volatile LONG s_flip_hooked;
 
+/* Retire latency: time from flip submission (NV097_FLIP_INCREMENT_WRITE)
+ * to nv2a_pb_flip_retired. We use a ring buffer of submission timestamps
+ * indexed by s_gpu.flips modulo 8 (max frames in flight). */
+#define FLIP_LATENCY_SLOTS 8
+static uint64_t s_flip_submit_ns[FLIP_LATENCY_SLOTS];
+
+/* Retire latency stats */
+typedef struct {
+    uint64_t retired;
+    uint64_t latency_sum_us;
+    uint64_t latency_max_us;
+    uint64_t window_start_ms;
+} flip_retire_stats_t;
+
+static flip_retire_stats_t s_flip_retire_stats = {0};
+
+static void flip_retire_stats_maybe_log(void)
+{
+    if (!flip_stats_enabled())
+        return;
+    uint64_t now_ms = GetTickCount64();
+    if (!s_flip_retire_stats.window_start_ms)
+        s_flip_retire_stats.window_start_ms = now_ms + 10000;
+    if (now_ms >= s_flip_retire_stats.window_start_ms) {
+        if (s_flip_retire_stats.retired) {
+            double avg_us = (double)s_flip_retire_stats.latency_sum_us / (double)s_flip_retire_stats.retired;
+            fprintf(stderr, "[flip] 10 s retire: retired %llu, latency avg %.1f us, max %llu us\n",
+                    (unsigned long long)s_flip_retire_stats.retired,
+                    avg_us, (unsigned long long)s_flip_retire_stats.latency_max_us);
+        }
+        s_flip_retire_stats.retired = 0;
+        s_flip_retire_stats.latency_sum_us = 0;
+        s_flip_retire_stats.latency_max_us = 0;
+        s_flip_retire_stats.window_start_ms = now_ms + 10000;
+    }
+}
+
 void nv2a_pb_flip_retired(unsigned n)
 {
     InterlockedExchange(&s_flip_hooked, 1);
     if (n) {
         InterlockedExchangeAdd(&s_flip_retired, (LONG)n);
         SetEvent(driver_event());
+
+        if (flip_stats_enabled()) {
+            uint64_t now_us = wait_now_us();
+            /* Retire n flips: use the submission timestamps in order.
+             * s_gpu.flip_read is the next to retire, so the retired flips
+             * are flip_read .. flip_read + n - 1. */
+            for (unsigned i = 0; i < n; i++) {
+                unsigned idx = (s_gpu.flip_read + i) % FLIP_LATENCY_SLOTS;
+                uint64_t submit_ns = s_flip_submit_ns[idx];
+                if (submit_ns) {
+                    uint64_t latency_us = (now_us * 1000 - submit_ns) / 1000;
+                    s_flip_retire_stats.latency_sum_us += latency_us;
+                    if (latency_us > s_flip_retire_stats.latency_max_us)
+                        s_flip_retire_stats.latency_max_us = latency_us;
+                    s_flip_retire_stats.retired++;
+                }
+            }
+            flip_retire_stats_maybe_log();
+        }
     }
 }
 
@@ -5169,6 +5262,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                          ? (s_gpu.flip_write + 1) % s_gpu.flip_modulo
                          : s_gpu.flip_write + 1;
         s_gpu.flips++;
+        if (flip_stats_enabled()) {
+            uint64_t now_ns = wait_now_us() * 1000;
+            s_flip_submit_ns[s_gpu.flips % FLIP_LATENCY_SLOTS] = now_ns;
+        }
         /* Verbose runs: the ranked unhandled-method report every 600 flips,
          * so a run that is killed rather than exits still leaves one. */
         if (pb_verbose() && s_gpu.flips % 600 == 0)
@@ -5251,6 +5348,13 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                     uint64_t start_us = wait_now_us();
                     DWORD r = WaitForSingleObject(driver_event(), 1);
                     wait_stats_record(&s_wait_flip, start_us, r == WAIT_TIMEOUT);
+                } else if (flip_stats_enabled()) {
+                    DWORD r = WaitForSingleObject(driver_event(), 1);
+                    if (r == WAIT_OBJECT_0)
+                        s_flip_loop_stats.signalled++;
+                    else if (r == WAIT_TIMEOUT)
+                        s_flip_loop_stats.timed_out++;
+                    flip_loop_stats_maybe_log();
                 } else {
                     WaitForSingleObject(driver_event(), 1);
                 }

@@ -103,6 +103,54 @@ static uint64_t hz_now(void)
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+/* RECOMP_FLIP_STATS=1: measure presenter breakdown in vk_flip/frame_begin. Off by default. */
+static int flip_stats_enabled(void)
+{
+    static int c = -1;
+    if (c < 0)
+        c = getenv("RECOMP_FLIP_STATS") != NULL;
+    return c;
+}
+
+/* Flip stats: presenter breakdown */
+typedef struct {
+    uint64_t flips;
+    uint64_t fence_wait_ns;
+    uint64_t acquire_ns;
+    uint64_t present_ns;
+    uint64_t other_ns;
+    uint64_t window_start_ns;
+} flip_presenter_stats_t;
+
+static flip_presenter_stats_t s_flip_presenter_stats = {0};
+
+/* Submission timestamp for presenter breakdown (vk_flip entry) */
+static uint64_t s_flip_submit_ns = 0;  /* set at vk_flip entry when stats enabled */
+
+static void flip_stats_maybe_log(void)
+{
+    if (!flip_stats_enabled())
+        return;
+    uint64_t now = hz_now();
+    if (now - s_flip_presenter_stats.window_start_ns >= 10000000000ull) {
+        if (s_flip_presenter_stats.flips) {
+            double fence_avg = (double)s_flip_presenter_stats.fence_wait_ns / 1000.0 / (double)s_flip_presenter_stats.flips;
+            double acquire_avg = (double)s_flip_presenter_stats.acquire_ns / 1000.0 / (double)s_flip_presenter_stats.flips;
+            double present_avg = (double)s_flip_presenter_stats.present_ns / 1000.0 / (double)s_flip_presenter_stats.flips;
+            double other_avg = (double)s_flip_presenter_stats.other_ns / 1000.0 / (double)s_flip_presenter_stats.flips;
+            fprintf(stderr, "[flip] 10 s presenter: flips %llu, fence wait %.1f us a flip, acquire %.1f us a flip, present %.1f us a flip, other %.1f us a flip\n",
+                    (unsigned long long)s_flip_presenter_stats.flips,
+                    fence_avg, acquire_avg, present_avg, other_avg);
+        }
+        s_flip_presenter_stats.flips = 0;
+        s_flip_presenter_stats.fence_wait_ns = 0;
+        s_flip_presenter_stats.acquire_ns = 0;
+        s_flip_presenter_stats.present_ns = 0;
+        s_flip_presenter_stats.other_ns = 0;
+        s_flip_presenter_stats.window_start_ns = now;
+    }
+}
+
 /* ── Device ───────────────────────────────────────────────────────── */
 
 static VkInstance       s_inst;
@@ -318,7 +366,10 @@ static void frame_begin(void)
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     s_f = &s_fr[s_fi];
     if (s_f->submitted) {
+        uint64_t t0 = flip_stats_enabled() ? hz_now() : 0;
         vkWaitForFences(s_dev, 1, &s_f->fence, VK_TRUE, UINT64_MAX);
+        if (flip_stats_enabled())
+            s_flip_presenter_stats.fence_wait_ns += hz_now() - t0;
         vkResetFences(s_dev, 1, &s_f->fence);
         s_f->submitted = 0;
     }
@@ -4677,9 +4728,16 @@ static void vk_flip(void)
     VkPipelineStageFlags ws = VK_PIPELINE_STAGE_TRANSFER_BIT |
                               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 
+    uint64_t flip_start_ns = flip_stats_enabled() ? hz_now() : 0;
+    uint64_t flip_acquire_ns = 0;
+    uint64_t flip_present_ns = 0;
+    if (flip_stats_enabled())
+        s_flip_submit_ns = flip_start_ns;  /* retire latency reference: vk_flip entry */
+
     if (!ready())
         return;
     pend_flush();
+
     if (s_ts_open && s_f->ts_pool) {            /* CT3-nx: the frame's drawing ends here */
         vkCmdWriteTimestamp(s_cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_f->ts_pool, 1);
         s_f->ts_valid = 1;
@@ -4863,8 +4921,14 @@ static void vk_flip(void)
 
     VT("flip %u: surface %08X drew %d, acquiring\n", s_frame, s ? s->va : 0, s_drew_any);
     if (!s_headless) {
+        uint64_t acquire_start = flip_stats_enabled() ? hz_now() : 0;
         VkResult rr = vkAcquireNextImageKHR(s_dev, s_swapchain, UINT64_MAX, s_f->acquired,
                                             VK_NULL_HANDLE, &idx);
+        if (flip_stats_enabled()) {
+            uint64_t elapsed = hz_now() - acquire_start;
+            s_flip_presenter_stats.acquire_ns += elapsed;
+            flip_acquire_ns = elapsed;
+        }
         if (rr == VK_ERROR_OUT_OF_DATE_KHR) {
             vkDeviceWaitIdle(s_dev);
             create_swapchain();
@@ -4964,7 +5028,13 @@ static void vk_flip(void)
         pi.pSwapchains = &s_swapchain;
         pi.pImageIndices = &idx;
         VT("flip %u: vkQueuePresentKHR\n", s_frame);
+        uint64_t present_start = flip_stats_enabled() ? hz_now() : 0;
         pr = vkQueuePresentKHR(s_queue, &pi);
+        if (flip_stats_enabled()) {
+            uint64_t elapsed = hz_now() - present_start;
+            s_flip_presenter_stats.present_ns += elapsed;
+            flip_present_ns = elapsed;
+        }
         if (nv2a_host_frame_presented)
             nv2a_host_frame_presented(s && s_drew_any ? s->pw : 0, s && s_drew_any ? s->ph : 0);
         if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) {
@@ -4985,6 +5055,18 @@ static void vk_flip(void)
     frame_begin();
     VT("flip %u: next frame recording\n", s_frame);
     s_dyn_valid = 0;
+
+    if (flip_stats_enabled()) {
+        uint64_t flip_end_ns = hz_now();
+        uint64_t total_ns = flip_end_ns - flip_start_ns;
+        uint64_t other_ns = 0;
+        if (total_ns > flip_acquire_ns + flip_present_ns)
+            other_ns = total_ns - flip_acquire_ns - flip_present_ns;
+        s_flip_presenter_stats.other_ns += other_ns;
+        s_flip_presenter_stats.flips++;
+        flip_stats_maybe_log();
+    }
+
 #if !defined(__SWITCH__)
     if (s_win) {
         SDL_Event e;

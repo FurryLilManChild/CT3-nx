@@ -1,5 +1,17 @@
 # Progress log (newest first)
 
+## 2026-12-14: flip and main-wait breakdown measurement
+
+- Implemented RECOMP_FLIP_STATS=1 flag (off by default) in xboxrecomp/src/nv2a_vk/nv2a_vk.c, xboxrecomp/src/kernel/nv2a_pb_exec.c, and xboxrecomp/src/kernel/kernel_bridge.c
+- Measures four metrics per 10-second window:
+  - A. Presenter breakdown in vk_flip/frame_begin: "[flip] 10 s presenter: flips F, fence wait A us a flip, acquire B us a flip, present C us a flip, other D us a flip"
+  - B. Retire latency from flip submission (NV097_FLIP_INCREMENT_WRITE in executor) to nv2a_pb_flip_retired: "[flip] 10 s retire: retired N, latency avg X us, max Y us"
+  - C. Flip loop wake reasons: signalled (WAIT_OBJECT_0) vs timed out (WAIT_TIMEOUT): "[flip] 10 s loop: signalled S, timed out T"
+  - D. Main thread kwait top 3 objects by address: "[kwait] 10 s top objects: 0xADDR calls C blocked B ms, ..."
+- With flag off: single predictable branch per instrumented site, no extra clock reads
+- With flag on: same Vulkan and system calls in same order; only clock reads added
+- Build: exit=0 (podman switch/build.sh), no new warnings in modified files
+
 ## 2026-12-14: wait chain measurement
 
 - Implemented RECOMP_WAIT_STATS=1 flag (off by default) in xboxrecomp/src/kernel/nv2a_pb_exec.c and kernel_bridge.c

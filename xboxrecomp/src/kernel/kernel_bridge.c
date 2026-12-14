@@ -67,6 +67,62 @@ static int wait_stats_enabled(void)
     return c;
 }
 
+/* RECOMP_FLIP_STATS=1: measure flip loop wake reasons, retire latency, top kwait objects. Off by default. */
+static int flip_stats_enabled(void)
+{
+    static int c = -1;
+    if (c < 0)
+        c = getenv("RECOMP_FLIP_STATS") != NULL;
+    return c;
+}
+
+/* Per-object kwait stats for RECOMP_FLIP_STATS=1 */
+#define KWAIT_TOP_OBJECTS 3
+typedef struct {
+    uint32_t addr;
+    uint64_t calls;
+    uint64_t blocked_us;
+} kwait_object_t;
+
+typedef struct {
+    kwait_object_t top[KWAIT_TOP_OBJECTS];
+    uint64_t window_start_ms;
+} kwait_objects_stats_t;
+
+static kwait_objects_stats_t s_kwait_objects_stats = {0};
+
+static void kwait_objects_stats_maybe_log(void)
+{
+    if (!flip_stats_enabled())
+        return;
+    uint64_t now_ms = GetTickCount64();
+    if (!s_kwait_objects_stats.window_start_ms)
+        s_kwait_objects_stats.window_start_ms = now_ms + 10000;
+    if (now_ms >= s_kwait_objects_stats.window_start_ms) {
+        int printed = 0;
+        fprintf(stderr, "[kwait] 10 s top objects:");
+        for (int i = 0; i < KWAIT_TOP_OBJECTS; i++) {
+            if (s_kwait_objects_stats.top[i].calls) {
+                double blocked_ms = (double)s_kwait_objects_stats.top[i].blocked_us / 1000.0;
+                fprintf(stderr, " 0x%08X calls %llu blocked %.1f ms",
+                        s_kwait_objects_stats.top[i].addr,
+                        (unsigned long long)s_kwait_objects_stats.top[i].calls,
+                        blocked_ms);
+                printed = 1;
+            }
+        }
+        if (printed)
+            fprintf(stderr, "\n");
+        /* Reset */
+        for (int i = 0; i < KWAIT_TOP_OBJECTS; i++) {
+            s_kwait_objects_stats.top[i].addr = 0;
+            s_kwait_objects_stats.top[i].calls = 0;
+            s_kwait_objects_stats.top[i].blocked_us = 0;
+        }
+        s_kwait_objects_stats.window_start_ms = now_ms + 10000;
+    }
+}
+
 /* Wait stats for kwait (main thread) */
 typedef struct {
     uint64_t calls;
@@ -2874,7 +2930,36 @@ static NTSTATUS kdisp_wait(uint32_t count, const uint32_t *vas,
                     s_kwait_stats.next_ms = now_ms + 10000;
                 }
             } else {
+                uint64_t start_us = flip_stats_enabled() ? wait_now_us() : 0;
                 SleepConditionVariableCS(&g_kdisp_cv, &g_kdisp_cs, slice);
+                if (flip_stats_enabled() && start_us) {
+                    uint64_t elapsed_us = wait_now_us() - start_us;
+                    if (elapsed_us >= 1000 && count > 0 && vas[0]) {
+                        uint32_t obj_addr = vas[0];
+                        /* Find or add to top objects */
+                        int found = -1;
+                        int empty = -1;
+                        uint64_t min_calls = UINT64_MAX;
+                        int min_idx = 0;
+                        for (int i = 0; i < KWAIT_TOP_OBJECTS; i++) {
+                            if (s_kwait_objects_stats.top[i].addr == obj_addr) {
+                                found = i;
+                                break;
+                            }
+                            if (s_kwait_objects_stats.top[i].calls == 0 && empty == -1)
+                                empty = i;
+                            if (s_kwait_objects_stats.top[i].calls < min_calls) {
+                                min_calls = s_kwait_objects_stats.top[i].calls;
+                                min_idx = i;
+                            }
+                        }
+                        int idx = found >= 0 ? found : (empty >= 0 ? empty : min_idx);
+                        s_kwait_objects_stats.top[idx].addr = obj_addr;
+                        s_kwait_objects_stats.top[idx].calls++;
+                        s_kwait_objects_stats.top[idx].blocked_us += elapsed_us;
+                    }
+                    kwait_objects_stats_maybe_log();
+                }
             }
         }
     }
