@@ -58,6 +58,38 @@ int xbox_log_quiet(void)
     return quiet;
 }
 
+/* RECOMP_WAIT_STATS=1: measure wait chain (trap, flip, kwait). Off by default. */
+static int wait_stats_enabled(void)
+{
+    static int c = -1;
+    if (c < 0)
+        c = getenv("RECOMP_WAIT_STATS") != NULL;
+    return c;
+}
+
+/* Wait stats for kwait (main thread) */
+typedef struct {
+    uint64_t calls;
+    uint64_t blocked;
+    uint64_t blocked_us;
+    uint64_t next_ms;
+    /* Categories: 0=event, 1=semaphore, 2=host_handle, 3=unknown */
+    uint64_t cat_calls[4];
+    uint64_t cat_blocked[4];
+    uint64_t cat_blocked_us[4];
+} kwait_stats_t;
+
+static kwait_stats_t s_kwait_stats;
+
+/* Microsecond clock using QueryPerformanceCounter */
+static uint64_t wait_now_us(void)
+{
+    LARGE_INTEGER c, f;
+    QueryPerformanceCounter(&c);
+    QueryPerformanceFrequency(&f);
+    return (uint64_t)((double)c.QuadPart * 1e6 / (double)f.QuadPart);
+}
+
 /* Access to recompiled code registers. Per-thread: RECOMP_TLS comes from
  * xbox_memory_layout.h and must match the definitions there -- a plain extern
  * here binds to the TLS template rather than the calling thread's copy, which
@@ -2770,7 +2802,80 @@ static NTSTATUS kdisp_wait(uint32_t count, const uint32_t *vas,
             }
             if (ms != 0)
                 xbox_gil_resv_drop(1);  /* CT3-nx: not signalled: this wait blocks */
-            SleepConditionVariableCS(&g_kdisp_cv, &g_kdisp_cs, slice);
+
+            /* Determine wait category for stats */
+            int cat = 3; /* unknown */
+            if (wait_stats_enabled()) {
+                for (i = 0; i < count; i++) {
+                    if (vas[i]) {
+                        uint8_t type = BRIDGE_MEM8(vas[i]);
+                        if (type == KDISP_EVENT_NOTIFICATION || type == KDISP_EVENT_SYNCHRONIZE) {
+                            cat = 0; /* event */
+                            break;
+                        }
+                        if (type == KDISP_SEMAPHORE) {
+                            cat = 1; /* semaphore */
+                            break;
+                        }
+                    }
+                    if (hosts[i]) {
+                        cat = 2; /* host_handle */
+                        break;
+                    }
+                }
+            }
+
+            if (wait_stats_enabled()) {
+                uint64_t start_us = wait_now_us();
+                SleepConditionVariableCS(&g_kdisp_cv, &g_kdisp_cs, slice);
+                uint64_t elapsed_us = wait_now_us() - start_us;
+                s_kwait_stats.calls++;
+                s_kwait_stats.cat_calls[cat]++;
+                /* SleepConditionVariableCS returns FALSE on timeout, TRUE on signaled */
+                /* But we can't easily tell if it was a real block vs immediate return.
+                 * The slice is at least 1ms (or the remaining timeout), so if it returns
+                 * after the full slice, it likely blocked. We'll count any wait with
+                 * slice > 0 as potentially blocked, and use the elapsed time. */
+                if (elapsed_us >= 1000) { /* blocked for at least ~1ms */
+                    s_kwait_stats.blocked++;
+                    s_kwait_stats.blocked_us += elapsed_us;
+                    s_kwait_stats.cat_blocked[cat]++;
+                    s_kwait_stats.cat_blocked_us[cat] += elapsed_us;
+                }
+                /* Report every 10 s */
+                uint64_t now_ms = GetTickCount64();
+                if (!s_kwait_stats.next_ms)
+                    s_kwait_stats.next_ms = now_ms + 10000;
+                if (now_ms >= s_kwait_stats.next_ms) {
+                    if (s_kwait_stats.blocked) {
+                        double avg_us = (double)s_kwait_stats.blocked_us / (double)s_kwait_stats.blocked;
+                        fprintf(stderr, "[wait] 10 s kwait: calls %llu, blocked %llu, blocked ms %.1f (avg %.1f us a block)\n",
+                                (unsigned long long)s_kwait_stats.calls,
+                                (unsigned long long)s_kwait_stats.blocked,
+                                (double)s_kwait_stats.blocked_us / 1000.0,
+                                avg_us);
+                        const char *cat_names[4] = {"event", "semaphore", "host_handle", "unknown"};
+                        for (int c = 0; c < 4; c++) {
+                            if (s_kwait_stats.cat_blocked[c]) {
+                                double cat_avg = (double)s_kwait_stats.cat_blocked_us[c] / (double)s_kwait_stats.cat_blocked[c];
+                                fprintf(stderr, "  [wait]   kwait %s: calls %llu, blocked %llu, blocked ms %.1f (avg %.1f us a block)\n",
+                                        cat_names[c],
+                                        (unsigned long long)s_kwait_stats.cat_calls[c],
+                                        (unsigned long long)s_kwait_stats.cat_blocked[c],
+                                        (double)s_kwait_stats.cat_blocked_us[c] / 1000.0,
+                                        cat_avg);
+                            }
+                        }
+                    }
+                    s_kwait_stats.calls = s_kwait_stats.blocked = s_kwait_stats.blocked_us = 0;
+                    for (int c = 0; c < 4; c++) {
+                        s_kwait_stats.cat_calls[c] = s_kwait_stats.cat_blocked[c] = s_kwait_stats.cat_blocked_us[c] = 0;
+                    }
+                    s_kwait_stats.next_ms = now_ms + 10000;
+                }
+            } else {
+                SleepConditionVariableCS(&g_kdisp_cv, &g_kdisp_cs, slice);
+            }
         }
     }
 }

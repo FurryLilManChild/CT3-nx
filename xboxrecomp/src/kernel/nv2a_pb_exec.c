@@ -58,6 +58,16 @@ static int env_once(const char *name, int *cache)
 }
 static int pb_verbose(void)   { static int c = -1; return env_once("RECOMP_PB_EXEC_VERBOSE", &c); }
 static int pb_ffp_trace(void) { static int c = -1; return env_once("RECOMP_FFP_TRACE", &c); }
+
+/* RECOMP_WAIT_STATS=1: measure wait chain (trap, flip, kwait). Off by default. */
+static int wait_stats_enabled(void)
+{
+    static int c = -1;
+    if (c < 0)
+        c = getenv("RECOMP_WAIT_STATS") != NULL;
+    return c;
+}
+
 void nv2a_pb_exec_report(void);
 
 /* Would writing this surface land on the title's own image?
@@ -3411,6 +3421,54 @@ static uint64_t dc_now_ns(void)
     return (uint64_t)((double)c.QuadPart * 1e9 / (double)f.QuadPart);
 #endif
 }
+
+/* Wait stats: microsecond clock using QueryPerformanceCounter */
+typedef struct {
+    uint64_t calls;
+    uint64_t blocked;
+    uint64_t blocked_us;
+    uint64_t next_ms;
+} wait_stats_t;
+
+static wait_stats_t s_wait_trap, s_wait_flip;
+
+static uint64_t wait_now_us(void)
+{
+    LARGE_INTEGER c, f;
+    QueryPerformanceCounter(&c);
+    QueryPerformanceFrequency(&f);
+    return (uint64_t)((double)c.QuadPart * 1e6 / (double)f.QuadPart);
+}
+
+static void wait_stats_record(wait_stats_t *w, uint64_t start_us, int blocked)
+{
+    if (!wait_stats_enabled())
+        return;
+    uint64_t elapsed = wait_now_us() - start_us;
+    w->calls++;
+    if (blocked) {
+        w->blocked++;
+        w->blocked_us += elapsed;
+    }
+    /* Report every 10 s */
+    uint64_t now_ms = GetTickCount64();
+    if (!w->next_ms)
+        w->next_ms = now_ms + 10000;
+    if (now_ms >= w->next_ms) {
+        if (w->blocked) {
+            double avg_us = (double)w->blocked_us / (double)w->blocked;
+            fprintf(stderr, "[wait] 10 s %s: calls %llu, blocked %llu, blocked ms %.1f (avg %.1f us a block)\n",
+                    w == &s_wait_trap ? "trap" : "flip",
+                    (unsigned long long)w->calls,
+                    (unsigned long long)w->blocked,
+                    (double)w->blocked_us / 1000.0,
+                    avg_us);
+        }
+        w->calls = w->blocked = w->blocked_us = 0;
+        w->next_ms = now_ms + 10000;
+    }
+}
+
 static void draw_cost_begin(void) { s_dc_t0 = dc_now_ns(); }
 static void draw_cost_end(void)
 {
@@ -4660,7 +4718,13 @@ static void trap_deliver_hooked(volatile uint32_t *nv, uint32_t method,
             pb_trap_stall_report();
             give_up = GetTickCount64() + 2000;
         }
-        WaitForSingleObject(driver_event(), 1);
+        if (wait_stats_enabled()) {
+            uint64_t start_us = wait_now_us();
+            DWORD r = WaitForSingleObject(driver_event(), 1);
+            wait_stats_record(&s_wait_trap, start_us, r == WAIT_TIMEOUT);
+        } else {
+            WaitForSingleObject(driver_event(), 1);
+        }
     }
     xbox_set_irq_line(3, 0);
     if ((++handled_n & 1023) == 0)
@@ -5183,7 +5247,13 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                                     : s_gpu.flip_read + 1;
                     break;
                 }
-                WaitForSingleObject(driver_event(), 1);
+                if (wait_stats_enabled()) {
+                    uint64_t start_us = wait_now_us();
+                    DWORD r = WaitForSingleObject(driver_event(), 1);
+                    wait_stats_record(&s_wait_flip, start_us, r == WAIT_TIMEOUT);
+                } else {
+                    WaitForSingleObject(driver_event(), 1);
+                }
             }
         } else {
             /* The stall ends when the buffer being read is the one just
