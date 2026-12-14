@@ -1,5 +1,21 @@
 # Progress log (newest first)
 
+## 2026-12-14: wait chain measurement
+
+- Implemented RECOMP_WAIT_STATS=1 flag (off by default) in xboxrecomp/src/kernel/nv2a_pb_exec.c and kernel_bridge.c
+- Measures three waits per 10-second window:
+  - trap: NOP trap wait loop in nv2a_pb_trap_deliver_hooked (graphics thread)
+  - flip: FLIP_STALL wait loop in nv2a_pb_exec_method (graphics thread)
+  - kwait: KeWaitForSingleObject/kdisp_wait in kernel_bridge.c (main thread)
+- Log format (exact):
+  "[wait] 10 s trap: calls C, blocked B, blocked ms T (avg U us a block)"
+  "[wait] 10 s flip: calls C, blocked B, blocked ms T (avg U us a block)"
+  "[wait] 10 s kwait: calls C, blocked B, blocked ms T (avg U us a block)"
+  plus per-category breakdown for kwait (event, semaphore, host_handle, unknown)
+- Uses QueryPerformanceCounter for microsecond timing; GetTickCount64 for 10s window
+- With flag off: single predictable branch per wait; with flag on: same calls in same order, only clock reads added
+- Build: exit=0 (podman switch/build.sh), no new warnings in modified files
+
 ## 2026-12-13: T4.0 draw merge measurement
 
 - Implemented RECOMP_DRAW_STATS=1 flag (off by default) in xboxrecomp/src/nv2a_vk/nv2a_vk.c
