@@ -1,5 +1,19 @@
 # Progress log (newest first)
 
+## 2026-12-14: frame-sync event measurement
+
+- Implemented RECOMP_SYNC_STATS=1 flag (off by default) in xboxrecomp/src/kernel/kernel_bridge.c
+- Measures wait-to-signal latency and signaller threads for guest dispatcher objects (KEVENT/KSEMAPHORE)
+- Log format (exact, every 10 s per object, top 3 by wait count):
+  "[sync] 10 s obj 0xADDR: waits W, signalled S, latency avg A us, p50 P us, p90 Q us, max M us; signallers: tid T1 N1 (irql L1), tid T2 N2 (irql L2) ..."
+- Uses existing wait_now_us() (QueryPerformanceCounter) for microsecond timing
+- Fixed-size histogram: 42 buckets (1 ms each up to 40 ms + overflow) for p50/p90, no dynamic allocation
+- 16-slot wait-start table keyed by thread ID; drops counted and reported
+- Signaller IRQL: 1 = dispatch (xbox_thread_holds_dispatch), 0 = thread, -1 = unknown
+- With flag off: single predictable branch per instrumented site (kdisp_wait entry, kdisp_wait exit, kdisp_signal), no clock reads
+- With flag on: same lock acquisitions, same CV operations, same returns; only clock reads and counter updates added
+- Build: exit=0 (podman switch/build.sh), no new warnings in modified files
+
 ## 2026-12-14: flip and main-wait breakdown measurement
 
 - Implemented RECOMP_FLIP_STATS=1 flag (off by default) in xboxrecomp/src/nv2a_vk/nv2a_vk.c, xboxrecomp/src/kernel/nv2a_pb_exec.c, and xboxrecomp/src/kernel/kernel_bridge.c
